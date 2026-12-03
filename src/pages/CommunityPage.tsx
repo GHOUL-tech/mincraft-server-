@@ -12,6 +12,10 @@ import {
 } from 'lucide-react';
 import { useApp } from '../context/AppContext';
 import { storage } from '../lib/firebase';
+import {
+  mirrorCommentToFirebaseFirst,
+  mirrorCommunityPostToFirebaseFirst,
+} from '../lib/firebaseSync';
 import { parseJsonResponse } from '../lib/http';
 import { CommunityPost, PostComment } from '../types';
 
@@ -42,6 +46,8 @@ function PostCard({
   post,
   canInteract,
   isAdminMode,
+  commentAuthorName,
+  commentAuthorBadge,
   authToken,
   onRefresh,
   onReport,
@@ -50,6 +56,8 @@ function PostCard({
   post: CommunityPost;
   canInteract: boolean;
   isAdminMode: boolean;
+  commentAuthorName: string;
+  commentAuthorBadge: 'Member' | 'Admin Team';
   authToken: string | null;
   onRefresh: () => Promise<void>;
   onReport: (post: CommunityPost) => void;
@@ -120,6 +128,13 @@ function PostCard({
     if (!clean) return;
     setBusyComment(true);
     try {
+      await mirrorCommentToFirebaseFirst({
+        postId: post.id,
+        authorName: commentAuthorName,
+        authorBadge: commentAuthorBadge,
+        text: clean,
+      });
+
       const res = await fetch(`/api/community/posts/${post.id}/comments`, {
         method: 'POST',
         headers: {
@@ -339,6 +354,22 @@ export function CommunityPage() {
         storagePath = upJson.storagePath || '';
       }
 
+      const randomBytes = new Uint8Array(3);
+      crypto.getRandomValues(randomBytes);
+      const randomHex = Array.from(randomBytes, (b) => b.toString(16).padStart(2, '0')).join('');
+      const postId = `post_${Date.now()}_${randomHex}`;
+
+      await mirrorCommunityPostToFirebaseFirst({
+        postId,
+        authorName: postAsAdminTeam ? 'Admin Team' : String(playerProfile?.ocName || 'Member'),
+        authorIgn: postAsAdminTeam ? 'AdminTeam' : String(playerProfile?.ign || 'Member'),
+        authorBadge: postAsAdminTeam ? 'Admin Team' : 'Member',
+        title: title.trim(),
+        caption: caption.trim(),
+        imageUrl,
+        storagePath,
+      });
+
       const postRes = await fetch('/api/community/posts', {
         method: 'POST',
         headers: {
@@ -346,6 +377,7 @@ export function CommunityPage() {
           Authorization: `Bearer ${authToken}`,
         },
         body: JSON.stringify({
+          postId,
           title: title.trim(),
           caption: caption.trim(),
           imageUrl,
@@ -491,6 +523,8 @@ export function CommunityPage() {
               post={post}
               canInteract={canInteract}
               isAdminMode={postAsAdminTeam}
+              commentAuthorName={postAsAdminTeam ? 'Admin Team' : String(playerProfile?.ocName || 'Member')}
+              commentAuthorBadge={postAsAdminTeam ? 'Admin Team' : 'Member'}
               authToken={authToken}
               onRefresh={refreshPublicData}
               onReport={(p) => setReportingPost(p)}

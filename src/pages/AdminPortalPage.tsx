@@ -7,6 +7,7 @@ import {
   Check,
   CheckCircle2,
   ClipboardList,
+  Database,
   FileWarning,
   Flag,
   MessageSquare,
@@ -26,6 +27,13 @@ import { useApp } from '../context/AppContext';
 import { getCountryFlag } from '../lib/countries';
 import { sendApprovalEmail } from '../lib/emailjs';
 import { storage } from '../lib/firebase';
+import {
+  mirrorCommentToFirebaseFirst,
+  mirrorNewsDeleteToFirebaseFirst,
+  mirrorNewsPublishToFirebaseFirst,
+  mirrorRecruitmentToggleToFirebaseFirst,
+  mirrorServerConfigToFirebaseFirst,
+} from '../lib/firebaseSync';
 import { parseJsonResponse } from '../lib/http';
 import {
   ADMIN_ROLES,
@@ -142,6 +150,7 @@ export function AdminPortalPage() {
     mode: 'revoke' | 'delete';
   } | null>(null);
   const [staffActionBusy, setStaffActionBusy] = useState(false);
+  const [backingUpSheets, setBackingUpSheets] = useState(false);
 
   // Server settings editor
   const [editOnline, setEditOnline] = useState(serverConfigPublic.serverOnline);
@@ -433,6 +442,12 @@ export function AdminPortalPage() {
     e.preventDefault();
     if (!adminCommentPostId || !adminCommentText.trim()) return;
     try {
+      await mirrorCommentToFirebaseFirst({
+        postId: adminCommentPostId,
+        authorName: 'Admin Team',
+        authorBadge: 'Admin Team',
+        text: adminCommentText.trim(),
+      });
       const res = await fetch(`/api/community/posts/${adminCommentPostId}/comments`, {
         method: 'POST',
         headers: {
@@ -533,6 +548,21 @@ export function AdminPortalPage() {
   const handlePublishNews = async (e: React.FormEvent) => {
     e.preventDefault();
     try {
+      const randomBytes = new Uint8Array(3);
+      crypto.getRandomValues(randomBytes);
+      const randomHex = Array.from(randomBytes, (b) => b.toString(16).padStart(2, '0')).join('');
+      const newsId = `news_${Date.now()}_${randomHex}`;
+
+      await mirrorNewsPublishToFirebaseFirst({
+        newsId,
+        title: newsTitle.trim(),
+        category: newsCategory,
+        summary: newsSummary.trim(),
+        content: newsContent.trim(),
+        imageUrl: newsImageUrl.trim(),
+        authorRole: adminProfile.role,
+      });
+
       const res = await fetch('/api/admin/news', {
         method: 'POST',
         headers: {
@@ -540,6 +570,7 @@ export function AdminPortalPage() {
           Authorization: `Bearer ${authToken}`,
         },
         body: JSON.stringify({
+          newsId,
           title: newsTitle.trim(),
           category: newsCategory,
           summary: newsSummary.trim(),
@@ -565,6 +596,7 @@ export function AdminPortalPage() {
   const handleDeleteNews = async (newsId: string, title: string) => {
     if (!canDeleteNewsDirectly) return;
     try {
+      await mirrorNewsDeleteToFirebaseFirst(newsId);
       const res = await fetch(`/api/admin/news/${newsId}`, {
         method: 'DELETE',
         headers: { Authorization: `Bearer ${authToken}` },
@@ -610,6 +642,10 @@ export function AdminPortalPage() {
   const handleToggleRecruitment = async () => {
     if (!canToggleRecruitment) return;
     try {
+      await mirrorRecruitmentToggleToFirebaseFirst(
+        !serverConfigPublic.recruitmentOpen,
+        adminProfile.username
+      );
       const res = await fetch('/api/admin/recruitment/toggle', {
         method: 'POST',
         headers: { Authorization: `Bearer ${authToken}` },
@@ -806,7 +842,23 @@ export function AdminPortalPage() {
 
   const handleSaveServerSettings = async (e: React.FormEvent) => {
     e.preventDefault();
+    const numericPlayers = Math.max(0, Number(editPlayerCount) || 0);
+    const numericMax = Math.max(1, Number(editMaxPlayers) || 100);
     try {
+      await mirrorServerConfigToFirebaseFirst({
+        serverOnline: editOnline,
+        onlinePlayers: numericPlayers,
+        maxPlayers: numericMax,
+        motd: editMotd.trim(),
+        updatedBy: adminProfile.username,
+        ...(isSuperAdmin
+          ? {
+              serverIp: editServerIp.trim(),
+              serverPort: editServerPort.trim(),
+              serverVersion: editServerVersion.trim(),
+            }
+          : {}),
+      });
       const res = await fetch('/api/admin/server-config', {
         method: 'POST',
         headers: {
@@ -815,8 +867,8 @@ export function AdminPortalPage() {
         },
         body: JSON.stringify({
           serverOnline: editOnline,
-          onlinePlayers: Math.max(0, Number(editPlayerCount) || 0),
-          maxPlayers: Math.max(1, Number(editMaxPlayers) || 100),
+          onlinePlayers: numericPlayers,
+          maxPlayers: numericMax,
           motd: editMotd.trim(),
           ...(isSuperAdmin
             ? {
@@ -836,6 +888,27 @@ export function AdminPortalPage() {
       notify('Realm status and server settings updated.');
     } catch (err) {
       notify(err instanceof Error ? err.message : 'Configuration save error.');
+    }
+  };
+
+  const handleManualSheetsBackup = async () => {
+    if (!isSuperAdmin || backingUpSheets) return;
+    setBackingUpSheets(true);
+    try {
+      const res = await fetch('/api/admin/backup-sheets', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${authToken}` },
+      });
+      const data = await parseJsonResponse<{ ok?: boolean; syncedAt?: string; error?: string }>(res);
+      if (!res.ok || !data.ok) {
+        throw new Error(data.error || 'Google Sheets backup failed.');
+      }
+      await loadDashboard();
+      notify('Full realm backup pushed to Google Sheets.');
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'Google Sheets backup error.');
+    } finally {
+      setBackingUpSheets(false);
     }
   };
 
@@ -1239,9 +1312,22 @@ export function AdminPortalPage() {
                   </>
                 )}
               </div>
-              <button type="submit" className="voxel-btn-emerald px-5 py-2 text-xs font-bold cursor-pointer">
-                Save Realm Configuration
-              </button>
+              <div className="flex flex-wrap items-center gap-3">
+                <button type="submit" className="voxel-btn-emerald px-5 py-2 text-xs font-bold cursor-pointer">
+                  Save Realm Configuration
+                </button>
+                {isSuperAdmin && (
+                  <button
+                    type="button"
+                    disabled={backingUpSheets}
+                    onClick={() => void handleManualSheetsBackup()}
+                    className="voxel-btn-gold px-4 py-2 text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-60"
+                  >
+                    <Database className="w-3.5 h-3.5" />
+                    {backingUpSheets ? 'Syncing to Sheets...' : 'Backup to Google Sheets'}
+                  </button>
+                )}
+              </div>
             </form>
           )}
         </div>

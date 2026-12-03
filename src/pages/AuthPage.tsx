@@ -1,9 +1,8 @@
 import React, { useState } from 'react';
-import { doc, serverTimestamp, setDoc } from 'firebase/firestore';
 import { CheckCircle2, ShieldAlert, UserPlus } from 'lucide-react';
 import { useApp } from '../context/AppContext';
 import { ALL_COUNTRIES } from '../lib/countries';
-import { db } from '../lib/firebase';
+import { savePendingRegistrationToFirebaseFirst } from '../lib/firebaseSync';
 import { parseJsonResponse } from '../lib/http';
 
 export function AuthPage() {
@@ -88,10 +87,43 @@ export function AuthPage() {
 
     setRegBusy(true);
     try {
+      const randomBytes = new Uint8Array(3);
+      crypto.getRandomValues(randomBytes);
+      const randomHex = Array.from(randomBytes, (b) => b.toString(16).padStart(2, '0')).join('');
+      const pendingId = `pending_${Date.now()}_${randomHex}`;
+
+      // 1) Save registration record to Firebase Firestore FIRST
+      try {
+        const hashRes = await fetch('/api/auth/hash-password', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ password }),
+        });
+        if (hashRes.ok) {
+          const hashJson = await parseJsonResponse<{ passwordHash?: string }>(hashRes);
+          if (hashJson.passwordHash) {
+            await savePendingRegistrationToFirebaseFirst({
+              pendingId,
+              ocName: cleanOc,
+              ign: cleanIgn,
+              email: cleanEmail,
+              age: numericAge,
+              gender,
+              country,
+              passwordHash: hashJson.passwordHash,
+            });
+          }
+        }
+      } catch {
+        // Proceed cleanly to primary registration + secondary Google Sheets backup
+      }
+
+      // 2) Persist primary state & push secondary backup to Google Sheets
       const regRes = await fetch('/api/auth/register', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
+          pendingId,
           ocName: cleanOc,
           ign: cleanIgn,
           email: cleanEmail,
@@ -110,21 +142,6 @@ export function AuthPage() {
       if (!regRes.ok || !regJson.ok || !regJson.id || !regJson.passwordHash) {
         throw new Error(regJson.error || 'Registration failed.');
       }
-
-      // Also mirror to Firestore pending_users
-      setDoc(doc(db, 'pending_users', regJson.id), {
-        ocName: cleanOc,
-        ign: cleanIgn,
-        email: cleanEmail,
-        emailLower: cleanEmail.toLowerCase(),
-        age: numericAge,
-        gender,
-        country,
-        passwordHash: regJson.passwordHash,
-        status: 'pending',
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      }).catch(() => {});
 
       setRegSuccess(true);
       setOcName('');

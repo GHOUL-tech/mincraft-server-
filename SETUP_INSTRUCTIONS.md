@@ -43,3 +43,18 @@ By default, AI Studio stores data in its local container (`.data/realm_state.jso
    - **AI Studio -> Settings -> Secrets**
 4. Also set a matching `SESSION_SECRET` in both places so tokens stay valid across restarts. Once connected, AI Studio automatically seeds your existing local realm data and screenshots into the shared database on first request, and every change made on either site updates the other automatically.
 
+## 5. Secondary Backup in Google Sheets (Google Apps Script)
+All changes save to **Firebase / primary database first** and then automatically push a secondary backup snapshot (with password hashes stripped) into a Google Spreadsheet via Apps Script:
+1. Open [Google Sheets](https://sheets.google.com) and create a new spreadsheet (e.g. `The Lost Soles — Backup DB`).
+2. Open **Extensions -> Apps Script**, replace the default code with the entire contents of `google-apps-script/Code.gs`, and save.
+3. *(Recommended)* In Apps Script **Project Settings -> Script Properties**, add:
+   - **Property:** `SYNC_SECRET`
+   - **Value:** Any long random secret string (must match `GOOGLE_SHEETS_SYNC_SECRET` below).
+4. Click **Deploy -> New deployment -> Web app**:
+   - **Execute as:** `Me`
+   - **Who has access:** `Anyone`
+5. Authorize the script when prompted and copy the generated `/exec` Web App URL (`https://script.google.com/macros/s/.../exec`).
+6. Add `GOOGLE_SHEETS_APP_SCRIPT_URL` and `GOOGLE_SHEETS_SYNC_SECRET` to **both**:
+   - **AI Studio -> Settings -> Secrets**
+   - **Vercel Project -> Settings -> Environment Variables**
+7. Once deployed, every registration, player approval, ban, community post, comment, announcement, admin change, support message, and server config update will first save to Firebase/primary storage and immediately back up to 14 organized tabs in your spreadsheet (`Server_Config`, `Pending_Users`, `Users`, `Admins`, `News`, `Community_Posts`, `Post_Comments`, `Reports`, `Admin_Applications`, `Ban_Requests`, `Promotion_Requests`, `Support_Messages`, `Audit_Logs`, and `Sync_History`). Super Admins can also trigger a manual full sync anytime from **Admin Portal -> Overview -> Backup to Google Sheets**.

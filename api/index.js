@@ -35,6 +35,29 @@ const KV_STATE_KEY = 'the_lost_soles:realm_state:v1';
 const KV_VERSION_KEY = 'the_lost_soles:realm_version:v1';
 const KV_IMG_PREFIX = 'the_lost_soles:img:';
 
+export function validateAppsScriptUrl(rawUrl) {
+  const clean = String(rawUrl || '').trim();
+  if (!clean) return '';
+  try {
+    const parsed = new URL(clean);
+    if (parsed.protocol !== 'https:') return '';
+    const host = parsed.hostname.toLowerCase();
+    if (host === 'script.google.com' || host === 'script.googleusercontent.com') {
+      return parsed.toString();
+    }
+    return '';
+  } catch {
+    return '';
+  }
+}
+
+const SHEETS_APP_SCRIPT_URL = validateAppsScriptUrl(process.env.GOOGLE_SHEETS_APP_SCRIPT_URL);
+const SHEETS_SYNC_SECRET = String(process.env.GOOGLE_SHEETS_SYNC_SECRET || '').trim();
+
+function getConfiguredSheetsUrl() {
+  return validateAppsScriptUrl(process.env.GOOGLE_SHEETS_APP_SCRIPT_URL) || SHEETS_APP_SCRIPT_URL;
+}
+
 const SESSION_SECRET = process.env.SESSION_SECRET || crypto.randomBytes(32).toString('hex');
 const DEFAULT_SUPER_ADMIN_ID = (process.env.SUPER_ADMIN_ID || 'Rahin').trim();
 const DEFAULT_SUPER_ADMIN_SCRYPT_HASH =
@@ -293,7 +316,7 @@ async function syncStateFromKv() {
       } else if (!kvHydrated && remoteVersion === 0 && currentLocalVer > 0) {
         // First time linking KV from an existing local dataset: seed KV & uploads automatically
         await syncLocalUploadsToKv();
-        await saveState();
+        await saveState('KV_INITIAL_MIGRATION');
       }
       kvHydrated = true;
     } catch {
@@ -305,28 +328,141 @@ async function syncStateFromKv() {
   await kvSyncPromise;
 }
 
-async function saveState() {
+export function buildSanitizedSheetsSnapshot(sourceState = state) {
+  return {
+    stateVersion: Number(sourceState?.stateVersion || 0),
+    serverConfigPublic: sourceState?.serverConfigPublic || {},
+    serverConfigPrivate: sourceState?.serverConfigPrivate || {},
+    pendingUsers: (sourceState?.pendingUsers || []).map((p) => {
+      const copy = { ...p };
+      delete copy.passwordHash;
+      return copy;
+    }),
+    users: (sourceState?.users || []).map((u) => {
+      const copy = { ...u };
+      delete copy.passwordHash;
+      return copy;
+    }),
+    admins: (sourceState?.admins || []).map((a) => {
+      const copy = { ...a };
+      delete copy.passwordHash;
+      return copy;
+    }),
+    news: sourceState?.news || [],
+    communityPosts: (sourceState?.communityPosts || []).map((post) => {
+      const copy = { ...post };
+      delete copy.likesBy;
+      return copy;
+    }),
+    postComments: sourceState?.postComments || {},
+    reports: sourceState?.reports || [],
+    adminApplications: (sourceState?.adminApplications || []).map((app) => {
+      const copy = { ...app };
+      delete copy.desiredPasswordHash;
+      return copy;
+    }),
+    banRequests: sourceState?.banRequests || [],
+    promotionRequests: sourceState?.promotionRequests || [],
+    supportThreads: sourceState?.supportThreads || [],
+    supportMessages: sourceState?.supportMessages || {},
+    auditLogs: sourceState?.auditLogs || [],
+  };
+}
+
+export async function pushSnapshotToGoogleSheets(
+  eventName = 'STATE_SYNC',
+  {
+    url = process.env.GOOGLE_SHEETS_APP_SCRIPT_URL || SHEETS_APP_SCRIPT_URL,
+    secret = process.env.GOOGLE_SHEETS_SYNC_SECRET || SHEETS_SYNC_SECRET,
+    sourceState = state,
+    fetchImpl = fetch,
+  } = {}
+) {
+  const validatedUrl = validateAppsScriptUrl(url);
+  if (!validatedUrl) {
+    return {
+      ok: false,
+      skipped: true,
+      error: 'GOOGLE_SHEETS_APP_SCRIPT_URL is not configured or invalid.',
+    };
+  }
+
+  try {
+    const payload = {
+      secret: String(secret || '').trim(),
+      event: String(eventName || 'STATE_SYNC'),
+      stateVersion: Number(sourceState?.stateVersion || Date.now()),
+      snapshot: buildSanitizedSheetsSnapshot(sourceState),
+    };
+
+    const res = await fetchImpl(validatedUrl, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+      redirect: 'follow',
+      signal: AbortSignal.timeout(15000),
+    });
+
+    const text = await res.text();
+    let parsed = null;
+    try {
+      parsed = JSON.parse(text);
+    } catch {
+      parsed = null;
+    }
+
+    if (!parsed && text.trim().startsWith('<')) {
+      const errMsg =
+        'Google Apps Script returned an access/login page instead of JSON. Set deployment "Who has access" to "Anyone" and redeploy.';
+      console.error('Google Sheets backup error:', errMsg);
+      return { ok: false, error: errMsg };
+    }
+
+    if (!res.ok || !parsed || parsed.ok !== true) {
+      const errMsg = parsed?.error || `Google Sheets sync HTTP ${res.status}`;
+      console.error('Google Sheets backup error:', errMsg);
+      return { ok: false, error: errMsg };
+    }
+
+    return {
+      ok: true,
+      event: parsed.event || eventName,
+      syncedAt: parsed.syncedAt || new Date().toISOString(),
+    };
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : 'Google Sheets sync failed.';
+    console.error('Google Sheets backup exception:', msg);
+    return { ok: false, error: msg };
+  }
+}
+
+async function saveState(eventName = 'STATE_SYNC', options = {}) {
   const nextVersion = Math.max(Date.now(), Number(state.stateVersion || 0) + 1);
   state.stateVersion = nextVersion;
   localSyncedVersion = nextVersion;
   writeStateToDisk(state);
 
-  if (!KV_ENABLED) return;
+  if (KV_ENABLED) {
+    const kvStatePayload = { ...state, uploadedImages: {} };
+    const serialized = JSON.stringify(kvStatePayload);
 
-  const kvStatePayload = KV_ENABLED ? { ...state, uploadedImages: {} } : state;
-  const serialized = JSON.stringify(kvStatePayload);
+    kvWriteChain = kvWriteChain
+      .then(() =>
+        kvPipeline([
+          ['SET', KV_STATE_KEY, serialized],
+          ['SET', KV_VERSION_KEY, String(nextVersion)],
+        ])
+      )
+      .catch((err) => {
+        console.error('KV save error:', err);
+      });
+    await kvWriteChain;
+  }
 
-  kvWriteChain = kvWriteChain
-    .then(() =>
-      kvPipeline([
-        ['SET', KV_STATE_KEY, serialized],
-        ['SET', KV_VERSION_KEY, String(nextVersion)],
-      ])
-    )
-    .catch((err) => {
-      console.error('KV save error:', err);
-    });
-  await kvWriteChain;
+  // Secondary backup runs strictly AFTER primary persistence completes
+  if (options.syncSheets !== false && getConfiguredSheetsUrl()) {
+    await pushSnapshotToGoogleSheets(eventName);
+  }
 }
 
 async function saveUploadedImage(filename, mime, base64, buf) {
@@ -350,7 +486,7 @@ async function saveUploadedImage(filename, mime, base64, buf) {
   if (IS_SERVERLESS) {
     state.uploadedImages = state.uploadedImages || {};
     state.uploadedImages[filename] = { mime, base64 };
-    await saveState();
+    await saveState('IMAGE_UPLOADED', { syncSheets: false });
   }
 }
 
@@ -581,6 +717,7 @@ export function createApiApp() {
       service: 'the-lost-soles',
       serverless: IS_SERVERLESS,
       cloudSync: KV_ENABLED,
+      sheetsBackup: Boolean(getConfiguredSheetsUrl()),
       stateVersion: state.stateVersion || 0,
     });
   });
@@ -657,7 +794,13 @@ export function createApiApp() {
     }
 
     const now = Date.now();
-    const pendingId = `pending_${now}_${crypto.randomBytes(3).toString('hex')}`;
+    const requestedPendingId = typeof req.body?.pendingId === 'string' ? req.body.pendingId.trim() : '';
+    const validCustomId =
+      /^pending_[0-9]+_[a-f0-9]{6}$/.test(requestedPendingId) &&
+      !state.pendingUsers.some((p) => p.id === requestedPendingId);
+    const pendingId = validCustomId
+      ? requestedPendingId
+      : `pending_${now}_${crypto.randomBytes(3).toString('hex')}`;
     const passwordHash = hashPassword(password);
     const record = {
       id: pendingId,
@@ -674,7 +817,7 @@ export function createApiApp() {
       updatedAt: now,
     };
     state.pendingUsers.unshift(record);
-    await saveState();
+    await saveState('PLAYER_REGISTERED');
 
     res.json({ ok: true, id: pendingId, passwordHash });
   }));
@@ -849,7 +992,7 @@ export function createApiApp() {
       createdAt: now,
       updatedAt: now,
     });
-    await saveState();
+    await saveState('ADMIN_APP_SUBMITTED');
     res.json({ ok: true, id: appId });
   }));
 
@@ -898,7 +1041,7 @@ export function createApiApp() {
       createdAt: now,
     };
     state.supportMessages[uid] = [...(state.supportMessages[uid] || []), msg];
-    await saveState();
+    await saveState('SUPPORT_MESSAGE');
     res.json({ ok: true, message: msg });
   }));
 
@@ -939,7 +1082,13 @@ export function createApiApp() {
     }
 
     const now = Date.now();
-    const postId = `post_${now}_${crypto.randomBytes(3).toString('hex')}`;
+    const requestedPostId = typeof req.body?.postId === 'string' ? req.body.postId.trim() : '';
+    const validCustomPostId =
+      /^post_[0-9]+_[a-f0-9]{6}$/.test(requestedPostId) &&
+      !state.communityPosts.some((p) => p.id === requestedPostId);
+    const postId = validCustomPostId
+      ? requestedPostId
+      : `post_${now}_${crypto.randomBytes(3).toString('hex')}`;
     const post = {
       id: postId,
       authorUid: session.sub,
@@ -957,7 +1106,7 @@ export function createApiApp() {
       updatedAt: now,
     };
     state.communityPosts.unshift(post);
-    await saveState();
+    await saveState('POST_CREATED');
     const { likesBy: _ignoredLikes, ...copy } = post;
     res.json({ ok: true, post: copy });
   }));
@@ -982,7 +1131,7 @@ export function createApiApp() {
     }
     post.likesBy = likesBy;
     post.updatedAt = Date.now();
-    await saveState();
+    await saveState('POST_LIKED');
     res.json({ ok: true, liked, likesCount: post.likesCount });
   }));
 
@@ -1020,7 +1169,7 @@ export function createApiApp() {
     state.postComments[post.id] = [...(state.postComments[post.id] || []), comment];
     post.commentsCount += 1;
     post.updatedAt = Date.now();
-    await saveState();
+    await saveState('POST_COMMENTED');
     res.json({ ok: true, comment, commentsCount: post.commentsCount });
   }));
 
@@ -1052,7 +1201,7 @@ export function createApiApp() {
       createdAt: now,
       updatedAt: now,
     });
-    await saveState();
+    await saveState('POST_REPORTED');
     res.json({ ok: true, id: repId });
   }));
 
@@ -1131,7 +1280,7 @@ export function createApiApp() {
       `${pending.ocName} (${pending.ign})`,
       `Approved registration and assigned Server Code ${serverCode}`
     );
-    await saveState();
+    await saveState('PLAYER_APPROVED');
     res.json({ ok: true, user: sanitizeUserForClient(newUser), serverCode });
   }));
 
@@ -1159,7 +1308,7 @@ export function createApiApp() {
       `${pending.ocName} (${pending.ign})`,
       'Application declined.'
     );
-    await saveState();
+    await saveState('PLAYER_REJECTED');
     res.json({ ok: true });
   }));
 
@@ -1191,7 +1340,7 @@ export function createApiApp() {
         String(target.ign),
         `Direct ban: ${reason}`
       );
-      await saveState();
+      await saveState('PLAYER_BANNED');
       res.json({ ok: true, mode: 'direct' });
       return;
     }
@@ -1221,7 +1370,7 @@ export function createApiApp() {
         String(target.ign),
         `Submitted ban request: ${reason}`
       );
-      await saveState();
+      await saveState('BAN_REQUEST_SUBMITTED');
       res.json({ ok: true, mode: 'pending' });
       return;
     }
@@ -1262,7 +1411,7 @@ export function createApiApp() {
       String(banReq.targetIgn),
       String(banReq.reason)
     );
-    await saveState();
+    await saveState('BAN_RESOLVED');
     res.json({ ok: true });
   }));
 
@@ -1300,7 +1449,7 @@ export function createApiApp() {
       String(rep.postTitle),
       String(rep.reason)
     );
-    await saveState();
+    await saveState('REPORT_RESOLVED');
     res.json({ ok: true });
   }));
 
@@ -1329,7 +1478,7 @@ export function createApiApp() {
       String(removed.title),
       `Removed post by ${removed.authorName}`
     );
-    await saveState();
+    await saveState('POST_DELETED');
     res.json({ ok: true });
   }));
 
@@ -1340,7 +1489,13 @@ export function createApiApp() {
       return;
     }
     const now = Date.now();
-    const id = `news_${now}_${crypto.randomBytes(3).toString('hex')}`;
+    const requestedNewsId = typeof req.body?.newsId === 'string' ? req.body.newsId.trim() : '';
+    const validCustomNewsId =
+      /^news_[0-9]+_[a-f0-9]{6}$/.test(requestedNewsId) &&
+      !state.news.some((n) => n.id === requestedNewsId);
+    const id = validCustomNewsId
+      ? requestedNewsId
+      : `news_${now}_${crypto.randomBytes(3).toString('hex')}`;
     const item = {
       id,
       title: String(req.body?.title || '').trim().slice(0, 120),
@@ -1359,7 +1514,7 @@ export function createApiApp() {
     };
     state.news.unshift(item);
     pushAuditLog(req.session.username || 'Admin', role, req.session.sub, 'NEWS_PUBLISHED', item.title, item.category);
-    await saveState();
+    await saveState('NEWS_PUBLISHED');
     res.json({ ok: true, item });
   }));
 
@@ -1377,7 +1532,7 @@ export function createApiApp() {
     const removed = state.news[idx];
     state.news.splice(idx, 1);
     pushAuditLog(req.session.username || 'Admin', role, req.session.sub, 'NEWS_DELETED', String(removed.title), 'Deleted announcement');
-    await saveState();
+    await saveState('NEWS_DELETED');
     res.json({ ok: true });
   }));
 
@@ -1397,7 +1552,7 @@ export function createApiApp() {
     item.flagReason = String(req.body?.reason || '').trim().slice(0, 500);
     item.updatedAt = Date.now();
     pushAuditLog(req.session.username || 'Admin', role, req.session.sub, 'NEWS_FLAGGED_FOR_DELETION', String(item.title), String(item.flagReason));
-    await saveState();
+    await saveState('NEWS_FLAGGED');
     res.json({ ok: true });
   }));
 
@@ -1423,7 +1578,7 @@ export function createApiApp() {
       'server_config/public',
       `Set recruitmentOpen to ${state.serverConfigPublic.recruitmentOpen}`
     );
-    await saveState();
+    await saveState('RECRUITMENT_TOGGLED');
     res.json({ ok: true, recruitmentOpen: state.serverConfigPublic.recruitmentOpen });
   }));
 
@@ -1446,7 +1601,7 @@ export function createApiApp() {
       appItem.reviewedBy = req.session.username || 'Admin';
       appItem.updatedAt = Date.now();
       pushAuditLog(req.session.username || 'Admin', role, req.session.sub, 'ADMIN_APP_REJECTED', String(appItem.desiredAdminUsername), 'Declined');
-      await saveState();
+      await saveState('ADMIN_APP_RESOLVED');
       res.json({ ok: true });
       return;
     }
@@ -1489,7 +1644,7 @@ export function createApiApp() {
     appItem.reviewedBy = req.session.username || 'Admin';
     appItem.updatedAt = now;
     pushAuditLog(req.session.username || 'Admin', role, req.session.sub, 'ADMIN_HIRED', `${newAdmin.username} (${appItem.ign})`, `Onboarded as ${assignedRole}`);
-    await saveState();
+    await saveState('ADMIN_APP_RESOLVED');
     res.json({ ok: true, admin: sanitizeAdminForClient(newAdmin) });
   }));
 
@@ -1516,7 +1671,7 @@ export function createApiApp() {
       updatedAt: now,
     });
     pushAuditLog(req.session.username || 'Admin', req.session.role, req.session.sub, 'PROMOTION_REQUESTED', req.session.username || '', `Requested ${requestedRole}`);
-    await saveState();
+    await saveState('PROMOTION_REQUESTED');
     res.json({ ok: true });
   }));
 
@@ -1562,7 +1717,7 @@ export function createApiApp() {
     promo.reviewedBy = req.session.username || 'Admin';
     promo.updatedAt = Date.now();
     pushAuditLog(req.session.username || 'Admin', role, req.session.sub, approve ? 'PROMOTION_APPROVED' : 'PROMOTION_REJECTED', String(promo.staffUsername), String(promo.requestedRole));
-    await saveState();
+    await saveState('PROMOTION_RESOLVED');
     res.json({ ok: true });
   }));
 
@@ -1629,7 +1784,7 @@ export function createApiApp() {
       `${target.username} (${target.adminId})`,
       `Changed role directly from ${previousRole} to ${newRole}`
     );
-    await saveState();
+    await saveState('STAFF_PROMOTED');
     res.json({ ok: true, admin: sanitizeAdminForClient(target) });
   }));
 
@@ -1675,7 +1830,7 @@ export function createApiApp() {
       `${target.username} (${target.adminId})`,
       `Removed from ${previousRole} and revoked Admin Portal access`
     );
-    await saveState();
+    await saveState('STAFF_REMOVED');
     res.json({ ok: true, admin: sanitizeAdminForClient(target) });
   }));
 
@@ -1722,7 +1877,7 @@ export function createApiApp() {
       `${target.username} (${target.adminId})`,
       `Permanently deleted admin account (previous role: ${target.role})`
     );
-    await saveState();
+    await saveState('STAFF_DELETED');
     res.json({ ok: true });
   }));
 
@@ -1754,7 +1909,7 @@ export function createApiApp() {
     thread.unreadByAdmin = false;
     thread.updatedAt = now;
     state.supportMessages[thread.id] = [...(state.supportMessages[thread.id] || []), msg];
-    await saveState();
+    await saveState('SUPPORT_MESSAGE');
     res.json({ ok: true, message: msg });
   }));
 
@@ -1782,8 +1937,37 @@ export function createApiApp() {
       };
     }
     pushAuditLog(req.session.username || 'Admin', role, req.session.sub, 'SERVER_CONFIG_UPDATED', 'server_config', 'Updated realm config');
-    await saveState();
+    await saveState('SERVER_CONFIG_UPDATED');
     res.json({ ok: true, serverConfigPublic: state.serverConfigPublic, serverConfigPrivate: state.serverConfigPrivate });
+  }));
+
+  app.post('/api/admin/backup-sheets', requireAdmin, asyncHandler(async (req, res) => {
+    if (req.session.role !== 'Super Admin') {
+      res.status(403).json({ error: 'Only Super Admin can trigger manual Google Sheets backup.' });
+      return;
+    }
+    if (!getConfiguredSheetsUrl()) {
+      res.status(400).json({
+        error: 'GOOGLE_SHEETS_APP_SCRIPT_URL is not configured in environment secrets.',
+      });
+      return;
+    }
+    await syncStateFromKv();
+    const result = await pushSnapshotToGoogleSheets('MANUAL_BACKUP');
+    if (!result.ok) {
+      res.status(502).json({ error: result.error || 'Google Sheets backup failed.' });
+      return;
+    }
+    pushAuditLog(
+      req.session.username || 'Super Admin',
+      req.session.role,
+      req.session.sub,
+      'SHEETS_MANUAL_BACKUP',
+      'Google Sheets',
+      'Manually pushed full realm backup to Google Sheets'
+    );
+    await saveState('AUDIT_ONLY', { syncSheets: false });
+    res.json({ ok: true, syncedAt: result.syncedAt });
   }));
 
   app.use('/api', (_req, res) => {
