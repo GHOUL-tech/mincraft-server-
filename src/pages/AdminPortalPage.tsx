@@ -918,6 +918,27 @@ export function AdminPortalPage() {
   const pendingBans = banRequests.filter((b) => b.status === 'pending');
   const pendingPromos = promoRequests.filter((p) => p.status === 'pending');
 
+  const handleUnbanPlayer = async (targetUser: UserProfile) => {
+    try {
+      const res = await fetch('/api/admin/unban-user', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${authToken}`,
+        },
+        body: JSON.stringify({ targetUserId: targetUser.id }),
+      });
+      const data = await parseJsonResponse<{ ok?: boolean; error?: string }>(res);
+      if (!res.ok || !data.ok) {
+        throw new Error(data.error || 'Failed to unban player.');
+      }
+      await loadDashboard();
+      notify(`Player ${targetUser.ign} has been unbanned and restored to Active status.`);
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'Unban error.');
+    }
+  };
+
   const filteredPlayers = usersList.filter((u) => {
     const q = playerSearch.trim().toLowerCase();
     if (!q) return true;
@@ -1463,6 +1484,16 @@ export function AdminPortalPage() {
                         >
                           <Ban className="w-3.5 h-3.5" />
                           {canBanDirectly ? 'Ban Player' : 'Request Ban'}
+                        </button>
+                      )}
+                      {u.status === 'banned' && (canBanDirectly || isHRSupervisor) && (
+                        <button
+                          type="button"
+                          onClick={() => void handleUnbanPlayer(u)}
+                          className="px-3 py-1.5 bg-[#38B000]/20 border border-[#38B000]/60 text-[#66E32B] font-semibold inline-flex items-center gap-1 cursor-pointer hover:bg-[#38B000]/30"
+                        >
+                          <CheckCircle2 className="w-3.5 h-3.5" />
+                          Unban Player
                         </button>
                       )}
                     </td>

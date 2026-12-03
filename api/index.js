@@ -442,26 +442,33 @@ async function saveState(eventName = 'STATE_SYNC', options = {}) {
   localSyncedVersion = nextVersion;
   writeStateToDisk(state);
 
+  // Primary persistence (Disk + KV) with automatic failover to Google Sheets if primary fails
+  let primarySuccess = true;
   if (KV_ENABLED) {
     const kvStatePayload = { ...state, uploadedImages: {} };
     const serialized = JSON.stringify(kvStatePayload);
 
-    kvWriteChain = kvWriteChain
-      .then(() =>
-        kvPipeline([
-          ['SET', KV_STATE_KEY, serialized],
-          ['SET', KV_VERSION_KEY, String(nextVersion)],
-        ])
-      )
-      .catch((err) => {
-        console.error('KV save error:', err);
-      });
-    await kvWriteChain;
+    try {
+      kvWriteChain = kvWriteChain
+        .then(() =>
+          kvPipeline([
+            ['SET', KV_STATE_KEY, serialized],
+            ['SET', KV_VERSION_KEY, String(nextVersion)],
+          ])
+        );
+      await kvWriteChain;
+    } catch (err) {
+      console.error('Primary KV/Firebase sync error, triggering automatic Google Sheets failover backup:', err);
+      primarySuccess = false;
+    }
   }
 
-  // Secondary backup runs strictly AFTER primary persistence completes
-  if (options.syncSheets !== false && getConfiguredSheetsUrl()) {
-    await pushSnapshotToGoogleSheets(eventName);
+  // Secondary backup runs strictly after primary persistence completes, or automatically if primary failed
+  if (options.syncSheets !== false && (getConfiguredSheetsUrl() || !primarySuccess)) {
+    const backupRes = await pushSnapshotToGoogleSheets(`${eventName}${primarySuccess ? '' : '_FAILOVER_BACKUP'}`);
+    if (!backupRes.ok && !primarySuccess) {
+      console.error('Critical: Both primary persistence and Google Sheets backup failover failed.');
+    }
   }
 }
 
@@ -1376,6 +1383,38 @@ export function createApiApp() {
     }
 
     res.status(403).json({ error: 'Your role cannot ban players.' });
+  }));
+
+  app.post('/api/admin/unban-user', requireAdmin, asyncHandler(async (req, res) => {
+    const role = req.session.role;
+    if (
+      role !== 'Super Admin' &&
+      role !== 'Guild Master Admin Supervisor' &&
+      role !== 'Guild Master Admin' &&
+      role !== 'HR Supervisor Admin'
+    ) {
+      res.status(403).json({ error: 'Insufficient permissions to unban players.' });
+      return;
+    }
+    const target = state.users.find((u) => u.id === req.body?.targetUserId);
+    if (!target) {
+      res.status(404).json({ error: 'Player not found.' });
+      return;
+    }
+    target.status = 'active';
+    target.banReason = '';
+    target.bannedBy = '';
+    target.updatedAt = Date.now();
+    pushAuditLog(
+      req.session.username || 'Admin',
+      role,
+      req.session.sub,
+      'PLAYER_UNBANNED',
+      String(target.ign),
+      'Unbanned player account and restored active status'
+    );
+    await saveState('PLAYER_UNBANNED');
+    res.json({ ok: true, user: sanitizeUserForClient(target) });
   }));
 
   app.post('/api/admin/resolve-ban', requireAdmin, asyncHandler(async (req, res) => {
