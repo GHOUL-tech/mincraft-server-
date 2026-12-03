@@ -5,6 +5,13 @@ import { NewsPost } from '../types';
 
 function formatDate(ts: unknown): string {
   if (!ts) return 'Recent';
+  if (typeof ts === 'number') {
+    return new Date(ts).toLocaleDateString('en-US', {
+      month: 'long',
+      day: 'numeric',
+      year: 'numeric',
+    });
+  }
   if (typeof ts === 'object' && ts !== null && 'toDate' in ts && typeof (ts as { toDate: () => Date }).toDate === 'function') {
     return (ts as { toDate: () => Date }).toDate().toLocaleDateString('en-US', {
       month: 'long',

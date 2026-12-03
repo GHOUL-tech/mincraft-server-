@@ -1,16 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
-import {
-  collection,
-  deleteDoc,
-  doc,
-  onSnapshot,
-  orderBy,
-  query,
-  serverTimestamp,
-  setDoc,
-  updateDoc,
-  writeBatch,
-} from 'firebase/firestore';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { deleteObject, ref } from 'firebase/storage';
 import {
   AlertTriangle,
@@ -29,7 +17,7 @@ import {
   ShieldAlert,
   ShieldCheck,
   Trash2,
-  UserCheck,
+  UserMinus,
   UserPlus,
   Users,
   XCircle,
@@ -37,7 +25,7 @@ import {
 import { useApp } from '../context/AppContext';
 import { getCountryFlag } from '../lib/countries';
 import { sendApprovalEmail } from '../lib/emailjs';
-import { OperationType, db, handleFirestoreError, storage } from '../lib/firebase';
+import { storage } from '../lib/firebase';
 import {
   ADMIN_ROLES,
   AdminAccount,
@@ -49,6 +37,7 @@ import {
   PostReport,
   PromotionRequest,
   ROLE_SLOT_LIMITS,
+  ServerConfigPrivate,
   SupportMessage,
   SupportThread,
   UserProfile,
@@ -65,7 +54,20 @@ type AdminTab =
 
 function formatTime(ts: unknown): string {
   if (!ts) return 'Just now';
-  if (typeof ts === 'object' && ts !== null && 'toDate' in ts && typeof (ts as { toDate: () => Date }).toDate === 'function') {
+  if (typeof ts === 'number') {
+    return new Date(ts).toLocaleString('en-US', {
+      month: 'short',
+      day: 'numeric',
+      hour: '2-digit',
+      minute: '2-digit',
+    });
+  }
+  if (
+    typeof ts === 'object' &&
+    ts !== null &&
+    'toDate' in ts &&
+    typeof (ts as { toDate: () => Date }).toDate === 'function'
+  ) {
     return (ts as { toDate: () => Date }).toDate().toLocaleString('en-US', {
       month: 'short',
       day: 'numeric',
@@ -76,15 +78,9 @@ function formatTime(ts: unknown): string {
   return 'Just now';
 }
 
-function generateServerCode(): string {
-  const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
-  const pick = (len: number) =>
-    Array.from({ length: len }, () => chars[Math.floor(Math.random() * chars.length)]).join('');
-  return `TLS-${pick(4)}-${pick(4)}`;
-}
-
 export function AdminPortalPage() {
   const {
+    authToken,
     firebaseUser,
     adminProfile,
     isAdminSessionActive,
@@ -93,12 +89,13 @@ export function AdminPortalPage() {
     serverConfigPrivate,
     newsList,
     communityPosts,
+    refreshPublicData,
   } = useApp();
 
   const [tab, setTab] = useState<AdminTab>('overview');
   const [toast, setToast] = useState<string>('');
 
-  // Real-time admin collections
+  // Admin Portal collections from server API
   const [pendingUsers, setPendingUsers] = useState<PendingUser[]>([]);
   const [usersList, setUsersList] = useState<UserProfile[]>([]);
   const [adminsList, setAdminsList] = useState<AdminAccount[]>([]);
@@ -134,9 +131,16 @@ export function AdminPortalPage() {
   const [selectedAppRoles, setSelectedAppRoles] = useState<Record<string, AdminRole>>({});
   const [expandedAppId, setExpandedAppId] = useState<string | null>(null);
 
-  // Reception Admin Promotion form
+  // Reception Admin Promotion form & Super Admin direct promotion / removal
   const [promoRequestedRole, setPromoRequestedRole] = useState<AdminRole>('HR Admin');
   const [promoJustification, setPromoJustification] = useState('');
+  const [directPromoteRoles, setDirectPromoteRoles] = useState<Record<string, AdminRole>>({});
+  const [promotingAdminId, setPromotingAdminId] = useState<string | null>(null);
+  const [staffActionTarget, setStaffActionTarget] = useState<{
+    admin: AdminAccount;
+    mode: 'revoke' | 'delete';
+  } | null>(null);
+  const [staffActionBusy, setStaffActionBusy] = useState(false);
 
   // Server settings editor
   const [editOnline, setEditOnline] = useState(serverConfigPublic.serverOnline);
@@ -183,140 +187,82 @@ export function AdminPortalPage() {
   const canModeratePosts = isSuperAdmin || isGMSupervisor || isGuildMaster;
   const canDeleteNewsDirectly = isSuperAdmin || isGMSupervisor;
 
-  const notify = (msg: string) => {
+  const notify = useCallback((msg: string) => {
     setToast(msg);
     setTimeout(() => setToast(''), 5500);
-  };
+  }, []);
 
-  const writeAuditLog = async (action: string, target: string, details: string) => {
-    if (!firebaseUser || !adminProfile) return;
-    const logId = `log_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
-    await setDoc(doc(db, 'audit_logs', logId), {
-      actorUid: firebaseUser.uid,
-      actorName: adminProfile.username,
-      actorRole: adminProfile.role,
-      action: action.slice(0, 100),
-      target: target.slice(0, 150),
-      details: details.slice(0, 1000),
-      createdAt: serverTimestamp(),
-    });
-  };
+  const loadDashboard = useCallback(async () => {
+    if (!authToken || !isAdminSessionActive) return;
+    try {
+      const res = await fetch('/api/admin/dashboard', {
+        headers: { Authorization: `Bearer ${authToken}` },
+      });
+      if (!res.ok) return;
+      const data = (await res.json()) as {
+        pendingUsers?: PendingUser[];
+        usersList?: UserProfile[];
+        adminsList?: AdminAccount[];
+        reports?: PostReport[];
+        adminApps?: AdminApplication[];
+        banRequests?: BanRequest[];
+        promoRequests?: PromotionRequest[];
+        auditLogs?: AuditLog[];
+        supportThreads?: SupportThread[];
+        serverConfigPrivate?: ServerConfigPrivate;
+      };
+      if (Array.isArray(data.pendingUsers)) setPendingUsers(data.pendingUsers);
+      if (Array.isArray(data.usersList)) setUsersList(data.usersList);
+      if (Array.isArray(data.adminsList)) setAdminsList(data.adminsList);
+      if (Array.isArray(data.reports)) setReports(data.reports);
+      if (Array.isArray(data.adminApps)) setAdminApps(data.adminApps);
+      if (Array.isArray(data.banRequests)) setBanRequests(data.banRequests);
+      if (Array.isArray(data.promoRequests)) setPromoRequests(data.promoRequests);
+      if (Array.isArray(data.auditLogs)) setAuditLogs(data.auditLogs);
+      if (Array.isArray(data.supportThreads)) setSupportThreads(data.supportThreads);
+    } catch {
+      // ignore transient network errors
+    }
+  }, [authToken, isAdminSessionActive]);
 
-  // Subscribe to Admin Portal Firestore collections based on role
   useEffect(() => {
-    if (!firebaseUser || !adminProfile || !isAdminSessionActive) return;
-    const unsubs: (() => void)[] = [];
+    if (!authToken || !adminProfile || !isAdminSessionActive) return;
+    void loadDashboard();
+    const timer = setInterval(() => {
+      void loadDashboard();
+    }, 5000);
+    return () => clearInterval(timer);
+  }, [authToken, adminProfile, isAdminSessionActive, loadDashboard]);
 
-    unsubs.push(
-      onSnapshot(
-        query(collection(db, 'audit_logs'), orderBy('createdAt', 'desc')),
-        (snap) => setAuditLogs(snap.docs.map((d) => ({ id: d.id, ...d.data() } as AuditLog))),
-        (err) => console.warn('Audit log read notice:', err.message)
-      )
-    );
-
-    unsubs.push(
-      onSnapshot(
-        query(collection(db, 'support_threads'), orderBy('updatedAt', 'desc')),
-        (snap) => setSupportThreads(snap.docs.map((d) => ({ id: d.id, ...d.data() } as SupportThread))),
-        (err) => console.warn('Support threads read notice:', err.message)
-      )
-    );
-
-    unsubs.push(
-      onSnapshot(
-        collection(db, 'admins'),
-        (snap) => setAdminsList(snap.docs.map((d) => ({ id: d.id, ...d.data() } as AdminAccount))),
-        (err) => console.warn('Admins list notice:', err.message)
-      )
-    );
-
-    if (canSeeSignups || isReception === false) {
-      unsubs.push(
-        onSnapshot(
-          query(collection(db, 'pending_users'), orderBy('createdAt', 'desc')),
-          (snap) => setPendingUsers(snap.docs.map((d) => ({ id: d.id, ...d.data() } as PendingUser))),
-          (err) => console.warn('Pending users notice:', err.message)
-        )
-      );
-      unsubs.push(
-        onSnapshot(
-          query(collection(db, 'users'), orderBy('createdAt', 'desc')),
-          (snap) => setUsersList(snap.docs.map((d) => ({ id: d.id, ...d.data() } as UserProfile))),
-          (err) => console.warn('Users list notice:', err.message)
-        )
-      );
+  const loadThreadMessages = useCallback(async () => {
+    if (!authToken || !activeThread) {
+      setThreadMessages([]);
+      return;
     }
-
-    if (canSeeReports) {
-      unsubs.push(
-        onSnapshot(
-          query(collection(db, 'reports'), orderBy('createdAt', 'desc')),
-          (snap) => setReports(snap.docs.map((d) => ({ id: d.id, ...d.data() } as PostReport))),
-          (err) => console.warn('Reports notice:', err.message)
-        )
-      );
+    try {
+      const res = await fetch(`/api/admin/support/${activeThread.id}/messages`, {
+        headers: { Authorization: `Bearer ${authToken}` },
+      });
+      if (res.ok) {
+        const data = (await res.json()) as { messages?: SupportMessage[] };
+        if (Array.isArray(data.messages)) setThreadMessages(data.messages);
+      }
+    } catch {
+      // ignore
     }
+  }, [authToken, activeThread]);
 
-    if (canSeeRecruitment) {
-      unsubs.push(
-        onSnapshot(
-          query(collection(db, 'admin_applications'), orderBy('createdAt', 'desc')),
-          (snap) => setAdminApps(snap.docs.map((d) => ({ id: d.id, ...d.data() } as AdminApplication))),
-          (err) => console.warn('Admin apps notice:', err.message)
-        )
-      );
-    }
-
-    if (canApproveBanRequests || canSubmitBanRequest || canBanDirectly) {
-      unsubs.push(
-        onSnapshot(
-          query(collection(db, 'ban_requests'), orderBy('createdAt', 'desc')),
-          (snap) => setBanRequests(snap.docs.map((d) => ({ id: d.id, ...d.data() } as BanRequest))),
-          (err) => console.warn('Ban requests notice:', err.message)
-        )
-      );
-    }
-
-    unsubs.push(
-      onSnapshot(
-        query(collection(db, 'promotion_requests'), orderBy('createdAt', 'desc')),
-        (snap) => setPromoRequests(snap.docs.map((d) => ({ id: d.id, ...d.data() } as PromotionRequest))),
-        (err) => console.warn('Promo requests notice:', err.message)
-      )
-    );
-
-    return () => {
-      unsubs.forEach((u) => u());
-    };
-  }, [
-    firebaseUser,
-    adminProfile,
-    isAdminSessionActive,
-    canSeeSignups,
-    canSeeReports,
-    canSeeRecruitment,
-    canApproveBanRequests,
-    canSubmitBanRequest,
-    canBanDirectly,
-    isReception,
-  ]);
-
-  // Active support thread messages
   useEffect(() => {
     if (!activeThread) {
       setThreadMessages([]);
       return;
     }
-    const q = query(
-      collection(db, 'support_threads', activeThread.id, 'messages'),
-      orderBy('createdAt', 'asc')
-    );
-    const unsub = onSnapshot(q, (snap) => {
-      setThreadMessages(snap.docs.map((d) => ({ id: d.id, ...d.data() } as SupportMessage)));
-    });
-    return () => unsub();
-  }, [activeThread]);
+    void loadThreadMessages();
+    const timer = setInterval(() => {
+      void loadThreadMessages();
+    }, 4000);
+    return () => clearInterval(timer);
+  }, [activeThread, loadThreadMessages]);
 
   const superAdminCount = useMemo(
     () => adminsList.filter((a) => a.active && a.role === 'Super Admin').length,
@@ -327,7 +273,7 @@ export function AdminPortalPage() {
     [adminsList]
   );
 
-  if (!firebaseUser || !adminProfile || !isAdminSessionActive) {
+  if (!authToken || !adminProfile || !isAdminSessionActive) {
     return (
       <div className="max-w-lg mx-auto px-4 py-16">
         <div className="voxel-panel p-8 text-center space-y-4">
@@ -348,68 +294,55 @@ export function AdminPortalPage() {
     );
   }
 
-  // Action Handlers
+  // Action Handlers wired to server RBAC endpoints
   const handleApproveSignup = async (pending: PendingUser) => {
-    const serverCode = generateServerCode();
-    const userId = `usr_${pending.ign.toLowerCase()}_${Date.now().toString(36)}`;
     try {
-      const batch = writeBatch(db);
-      batch.set(doc(db, 'users', userId), {
-        authUid: '',
-        ocName: pending.ocName,
-        ign: pending.ign,
-        email: pending.email,
-        emailLower: pending.emailLower,
-        age: pending.age,
-        gender: pending.gender,
-        country: pending.country,
-        passwordHash: pending.passwordHash,
-        serverCode,
-        serverIp: serverConfigPrivate.serverIp,
-        status: 'active',
-        banReason: '',
-        approvedBy: adminProfile.username,
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
+      const res = await fetch('/api/admin/approve-user', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${authToken}`,
+        },
+        body: JSON.stringify({ pendingId: pending.id }),
       });
-      batch.update(doc(db, 'pending_users', pending.id), {
-        status: 'approved',
-        reviewedBy: adminProfile.username,
-        updatedAt: serverTimestamp(),
-      });
-      await batch.commit();
-
-      await writeAuditLog(
-        'PLAYER_APPROVED',
-        `${pending.ocName} (${pending.ign})`,
-        `Approved registration and assigned Server Code ${serverCode}`
-      );
+      const data = (await res.json()) as { ok?: boolean; serverCode?: string; error?: string };
+      if (!res.ok || !data.ok || !data.serverCode) {
+        throw new Error(data.error || 'Failed to approve registration.');
+      }
 
       const emailResult = await sendApprovalEmail({
         toName: pending.ocName,
         toEmail: pending.email,
         ign: pending.ign,
         serverIp: serverConfigPrivate.serverIp,
-        serverCode,
+        serverCode: data.serverCode,
       });
 
-      notify(`Approved ${pending.ign} (Code: ${serverCode}). ${emailResult.message}`);
+      await loadDashboard();
+      notify(`Approved ${pending.ign} (Code: ${data.serverCode}). ${emailResult.message}`);
     } catch (err) {
-      handleFirestoreError(err, OperationType.WRITE, `users/${userId}`);
+      notify(err instanceof Error ? err.message : 'Approval error.');
     }
   };
 
   const handleRejectSignup = async (pending: PendingUser) => {
     try {
-      await updateDoc(doc(db, 'pending_users', pending.id), {
-        status: 'rejected',
-        reviewedBy: adminProfile.username,
-        updatedAt: serverTimestamp(),
+      const res = await fetch('/api/admin/reject-user', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${authToken}`,
+        },
+        body: JSON.stringify({ pendingId: pending.id }),
       });
-      await writeAuditLog('PLAYER_REJECTED', `${pending.ocName} (${pending.ign})`, 'Application declined.');
+      const data = (await res.json()) as { ok?: boolean; error?: string };
+      if (!res.ok || !data.ok) {
+        throw new Error(data.error || 'Failed to reject registration.');
+      }
+      await loadDashboard();
       notify(`Rejected registration for ${pending.ign}.`);
     } catch (err) {
-      handleFirestoreError(err, OperationType.UPDATE, `pending_users/${pending.id}`);
+      notify(err instanceof Error ? err.message : 'Rejection error.');
     }
   };
 
@@ -423,85 +356,50 @@ export function AdminPortalPage() {
     }
 
     try {
-      if (canBanDirectly) {
-        const batch = writeBatch(db);
-        batch.update(doc(db, 'users', banTarget.id), {
-          status: 'banned',
-          banReason: cleanReason,
-          bannedBy: adminProfile.username,
-          updatedAt: serverTimestamp(),
-        });
-        if (banTarget.authUid) {
-          batch.update(doc(db, 'users_by_uid', banTarget.authUid), {
-            status: 'banned',
-            updatedAt: serverTimestamp(),
-          });
-        }
-        await batch.commit();
-        await writeAuditLog('PLAYER_BANNED', `${banTarget.ign}`, `Direct ban: ${cleanReason}`);
+      const res = await fetch('/api/admin/ban-user', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${authToken}`,
+        },
+        body: JSON.stringify({ targetUserId: banTarget.id, reason: cleanReason }),
+      });
+      const data = (await res.json()) as { ok?: boolean; mode?: 'direct' | 'pending'; error?: string };
+      if (!res.ok || !data.ok) {
+        throw new Error(data.error || 'Ban action failed.');
+      }
+      if (data.mode === 'direct') {
         notify(`${banTarget.ign} has been banned.`);
-      } else if (canSubmitBanRequest) {
-        const banId = `ban_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
-        await setDoc(doc(db, 'ban_requests', banId), {
-          targetUserId: banTarget.id,
-          targetIgn: banTarget.ign,
-          targetOcName: banTarget.ocName,
-          reason: cleanReason,
-          requestedByUid: firebaseUser.uid,
-          requestedByName: adminProfile.username,
-          requestedByRole: adminProfile.role,
-          status: 'pending',
-          reviewedBy: '',
-          createdAt: serverTimestamp(),
-          updatedAt: serverTimestamp(),
-        });
-        await writeAuditLog(
-          'BAN_REQUEST_SUBMITTED',
-          banTarget.ign,
-          `Submitted ban request to HR Supervisor Admin: ${cleanReason}`
-        );
+      } else {
         notify(`Ban request for ${banTarget.ign} submitted to Pending Approval queue.`);
       }
       setBanTarget(null);
       setBanReason('');
+      await loadDashboard();
     } catch (err) {
-      handleFirestoreError(err, OperationType.WRITE, 'ban_action');
+      notify(err instanceof Error ? err.message : 'Ban error.');
     }
   };
 
   const handleResolveBanRequest = async (req: BanRequest, approve: boolean) => {
     if (!canApproveBanRequests) return;
     try {
-      const batch = writeBatch(db);
-      batch.update(doc(db, 'ban_requests', req.id), {
-        status: approve ? 'approved' : 'rejected',
-        reviewedBy: adminProfile.username,
-        updatedAt: serverTimestamp(),
+      const res = await fetch('/api/admin/resolve-ban', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${authToken}`,
+        },
+        body: JSON.stringify({ banId: req.id, approve }),
       });
-      if (approve) {
-        const targetUser = usersList.find((u) => u.id === req.targetUserId);
-        batch.update(doc(db, 'users', req.targetUserId), {
-          status: 'banned',
-          banReason: req.reason,
-          bannedBy: `${req.requestedByName} (Approved by ${adminProfile.username})`,
-          updatedAt: serverTimestamp(),
-        });
-        if (targetUser?.authUid) {
-          batch.update(doc(db, 'users_by_uid', targetUser.authUid), {
-            status: 'banned',
-            updatedAt: serverTimestamp(),
-          });
-        }
+      const data = (await res.json()) as { ok?: boolean; error?: string };
+      if (!res.ok || !data.ok) {
+        throw new Error(data.error || 'Failed to resolve ban request.');
       }
-      await batch.commit();
-      await writeAuditLog(
-        approve ? 'BAN_REQUEST_APPROVED' : 'BAN_REQUEST_REJECTED',
-        req.targetIgn,
-        `Requested by ${req.requestedByName}. Reason: ${req.reason}`
-      );
+      await loadDashboard();
       notify(`Ban request for ${req.targetIgn} ${approve ? 'approved' : 'rejected'}.`);
     } catch (err) {
-      handleFirestoreError(err, OperationType.UPDATE, `ban_requests/${req.id}`);
+      notify(err instanceof Error ? err.message : 'Failed to resolve ban request.');
     }
   };
 
@@ -510,135 +408,175 @@ export function AdminPortalPage() {
     if (!activeThread || !replyText.trim()) return;
     const clean = replyText.trim();
     try {
-      const msgId = `msg_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
-      const batch = writeBatch(db);
-      batch.update(doc(db, 'support_threads', activeThread.id), {
-        lastMessage: clean.slice(0, 300),
-        unreadByAdmin: false,
-        updatedAt: serverTimestamp(),
+      const res = await fetch(`/api/admin/support/${activeThread.id}/messages`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${authToken}`,
+        },
+        body: JSON.stringify({ text: clean }),
       });
-      batch.set(doc(db, 'support_threads', activeThread.id, 'messages', msgId), {
-        senderUid: firebaseUser.uid,
-        senderName: `Admin Team · ${adminProfile.username}`,
-        senderType: 'admin',
-        text: clean.slice(0, 1500),
-        createdAt: serverTimestamp(),
-      });
-      await batch.commit();
+      const data = (await res.json()) as { ok?: boolean; error?: string };
+      if (!res.ok || !data.ok) {
+        throw new Error(data.error || 'Failed to send reply.');
+      }
       setReplyText('');
+      await loadThreadMessages();
+      await loadDashboard();
     } catch (err) {
-      handleFirestoreError(err, OperationType.CREATE, `support_threads/${activeThread.id}/messages`);
+      notify(err instanceof Error ? err.message : 'Reply error.');
     }
   };
 
   const handleAdminCommentOnPost = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!adminCommentPostId || !adminCommentText.trim()) return;
-    const targetPost = communityPosts.find((p) => p.id === adminCommentPostId);
-    if (!targetPost) return;
     try {
-      const commentId = `c_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
-      const batch = writeBatch(db);
-      batch.set(doc(db, 'community_posts', adminCommentPostId, 'comments', commentId), {
-        authorUid: firebaseUser.uid,
-        authorName: 'Admin Team',
-        authorBadge: 'Admin Team',
-        text: adminCommentText.trim().slice(0, 800),
-        createdAt: serverTimestamp(),
+      const res = await fetch(`/api/community/posts/${adminCommentPostId}/comments`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${authToken}`,
+        },
+        body: JSON.stringify({ text: adminCommentText.trim() }),
       });
-      batch.update(doc(db, 'community_posts', adminCommentPostId), {
-        commentsCount: targetPost.commentsCount + 1,
-        updatedAt: serverTimestamp(),
-      });
-      await batch.commit();
+      const data = (await res.json()) as { ok?: boolean; error?: string };
+      if (!res.ok || !data.ok) {
+        throw new Error(data.error || 'Failed to post official comment.');
+      }
       setAdminCommentPostId(null);
       setAdminCommentText('');
+      await refreshPublicData();
       notify('Comment posted as Admin Team.');
     } catch (err) {
-      handleFirestoreError(err, OperationType.CREATE, `community_posts/${adminCommentPostId}/comments`);
+      notify(err instanceof Error ? err.message : 'Comment error.');
+    }
+  };
+
+  const handleDeleteCommunityPost = async (postId: string, title: string, storagePath?: string) => {
+    if (!canModeratePosts) return;
+    try {
+      if (firebaseUser && storagePath && !storagePath.startsWith('local:')) {
+        try {
+          await deleteObject(ref(storage, storagePath));
+        } catch {
+          // ignore storage miss
+        }
+      }
+      const res = await fetch(`/api/admin/posts/${postId}`, {
+        method: 'DELETE',
+        headers: { Authorization: `Bearer ${authToken}` },
+      });
+      const data = (await res.json()) as { ok?: boolean; error?: string };
+      if (!res.ok || !data.ok) {
+        throw new Error(data.error || 'Failed to delete community post.');
+      }
+      await refreshPublicData();
+      await loadDashboard();
+      notify(`Deleted community post "${title}".`);
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'Delete post error.');
     }
   };
 
   const handleApproveDeleteReport = async (report: PostReport) => {
     try {
-      // Delete image from Firebase Storage if present
-      if (report.postStoragePath) {
+      if (firebaseUser && report.postStoragePath && !report.postStoragePath.startsWith('local:')) {
         try {
           await deleteObject(ref(storage, report.postStoragePath));
-        } catch (storageErr) {
-          console.warn('Storage delete warning:', storageErr);
+        } catch {
+          // ignore storage miss
         }
       }
-      const batch = writeBatch(db);
-      batch.delete(doc(db, 'community_posts', report.postId));
-      batch.update(doc(db, 'reports', report.id), {
-        status: 'deleted',
-        resolvedBy: adminProfile.username,
-        updatedAt: serverTimestamp(),
+      const res = await fetch(`/api/admin/reports/${report.id}/resolve`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${authToken}`,
+        },
+        body: JSON.stringify({ action: 'delete' }),
       });
-      await batch.commit();
-      await writeAuditLog(
-        'REPORT_POST_DELETED',
-        report.postTitle,
-        `Permanently deleted post by ${report.postAuthorName}. Reason: ${report.reason}`
-      );
+      const data = (await res.json()) as { ok?: boolean; error?: string };
+      if (!res.ok || !data.ok) {
+        throw new Error(data.error || 'Failed to delete reported post.');
+      }
+      await refreshPublicData();
+      await loadDashboard();
       notify(`Post "${report.postTitle}" permanently deleted.`);
     } catch (err) {
-      handleFirestoreError(err, OperationType.DELETE, `community_posts/${report.postId}`);
+      notify(err instanceof Error ? err.message : 'Report action error.');
     }
   };
 
   const handleDismissReport = async (report: PostReport) => {
     try {
-      await updateDoc(doc(db, 'reports', report.id), {
-        status: 'dismissed',
-        resolvedBy: adminProfile.username,
-        updatedAt: serverTimestamp(),
+      const res = await fetch(`/api/admin/reports/${report.id}/resolve`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${authToken}`,
+        },
+        body: JSON.stringify({ action: 'dismiss' }),
       });
-      await writeAuditLog('REPORT_DISMISSED', report.postTitle, `Dismissed report from ${report.reporterName}.`);
+      const data = (await res.json()) as { ok?: boolean; error?: string };
+      if (!res.ok || !data.ok) {
+        throw new Error(data.error || 'Failed to dismiss report.');
+      }
+      await loadDashboard();
       notify('Report dismissed.');
     } catch (err) {
-      handleFirestoreError(err, OperationType.UPDATE, `reports/${report.id}`);
+      notify(err instanceof Error ? err.message : 'Dismiss report error.');
     }
   };
 
   const handlePublishNews = async (e: React.FormEvent) => {
     e.preventDefault();
     try {
-      const newsId = `news_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
-      await setDoc(doc(db, 'news', newsId), {
-        title: newsTitle.trim(),
-        category: newsCategory,
-        summary: newsSummary.trim(),
-        content: newsContent.trim(),
-        imageUrl: newsImageUrl.trim(),
-        authorName: 'Admin Team',
-        authorRole: adminProfile.role,
-        authorUid: firebaseUser.uid,
-        flaggedForDeletion: false,
-        flaggedBy: '',
-        flagReason: '',
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
+      const res = await fetch('/api/admin/news', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${authToken}`,
+        },
+        body: JSON.stringify({
+          title: newsTitle.trim(),
+          category: newsCategory,
+          summary: newsSummary.trim(),
+          content: newsContent.trim(),
+          imageUrl: newsImageUrl.trim(),
+        }),
       });
-      await writeAuditLog('NEWS_PUBLISHED', newsTitle.trim(), `Category: ${newsCategory}`);
+      const data = (await res.json()) as { ok?: boolean; error?: string };
+      if (!res.ok || !data.ok) {
+        throw new Error(data.error || 'Failed to publish announcement.');
+      }
       setNewsTitle('');
       setNewsSummary('');
       setNewsContent('');
+      await refreshPublicData();
+      await loadDashboard();
       notify('Announcement published to Home and News pages.');
     } catch (err) {
-      handleFirestoreError(err, OperationType.CREATE, 'news');
+      notify(err instanceof Error ? err.message : 'Publish announcement error.');
     }
   };
 
   const handleDeleteNews = async (newsId: string, title: string) => {
     if (!canDeleteNewsDirectly) return;
     try {
-      await deleteDoc(doc(db, 'news', newsId));
-      await writeAuditLog('NEWS_DELETED', title, 'Deleted announcement.');
+      const res = await fetch(`/api/admin/news/${newsId}`, {
+        method: 'DELETE',
+        headers: { Authorization: `Bearer ${authToken}` },
+      });
+      const data = (await res.json()) as { ok?: boolean; error?: string };
+      if (!res.ok || !data.ok) {
+        throw new Error(data.error || 'Failed to delete announcement.');
+      }
+      await refreshPublicData();
+      await loadDashboard();
       notify(`Deleted announcement "${title}".`);
     } catch (err) {
-      handleFirestoreError(err, OperationType.DELETE, `news/${newsId}`);
+      notify(err instanceof Error ? err.message : 'Delete announcement error.');
     }
   };
 
@@ -646,42 +584,44 @@ export function AdminPortalPage() {
     e.preventDefault();
     if (!flagNewsId || !flagNewsReason.trim()) return;
     try {
-      await updateDoc(doc(db, 'news', flagNewsId), {
-        flaggedForDeletion: true,
-        flaggedBy: adminProfile.username,
-        flagReason: flagNewsReason.trim(),
-        updatedAt: serverTimestamp(),
+      const res = await fetch(`/api/admin/news/${flagNewsId}/flag`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${authToken}`,
+        },
+        body: JSON.stringify({ reason: flagNewsReason.trim() }),
       });
-      await writeAuditLog(
-        'NEWS_FLAGGED_FOR_DELETION',
-        flagNewsId,
-        `Flagged for Guild Master Admin Supervisor review: ${flagNewsReason.trim()}`
-      );
+      const data = (await res.json()) as { ok?: boolean; error?: string };
+      if (!res.ok || !data.ok) {
+        throw new Error(data.error || 'Failed to flag announcement.');
+      }
       setFlagNewsId(null);
       setFlagNewsReason('');
+      await refreshPublicData();
+      await loadDashboard();
       notify('Announcement flagged for Guild Master Admin Supervisor review.');
     } catch (err) {
-      handleFirestoreError(err, OperationType.UPDATE, `news/${flagNewsId}`);
+      notify(err instanceof Error ? err.message : 'Flag announcement error.');
     }
   };
 
   const handleToggleRecruitment = async () => {
     if (!canToggleRecruitment) return;
-    const nextVal = !serverConfigPublic.recruitmentOpen;
     try {
-      await updateDoc(doc(db, 'server_config', 'public'), {
-        recruitmentOpen: nextVal,
-        updatedAt: serverTimestamp(),
-        updatedBy: adminProfile.username,
+      const res = await fetch('/api/admin/recruitment/toggle', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${authToken}` },
       });
-      await writeAuditLog(
-        'RECRUITMENT_TOGGLED',
-        'server_config/public',
-        `Set Join as Admin on Server visibility to ${nextVal ? 'ON' : 'OFF'}`
-      );
-      notify(`"Join as Admin on Server" is now ${nextVal ? 'VISIBLE' : 'HIDDEN'} in Player Profiles.`);
+      const data = (await res.json()) as { ok?: boolean; recruitmentOpen?: boolean; error?: string };
+      if (!res.ok || !data.ok) {
+        throw new Error(data.error || 'Failed to toggle recruitment.');
+      }
+      await refreshPublicData();
+      await loadDashboard();
+      notify(`"Join as Admin on Server" is now ${data.recruitmentOpen ? 'VISIBLE' : 'HIDDEN'} in Player Profiles.`);
     } catch (err) {
-      handleFirestoreError(err, OperationType.UPDATE, 'server_config/public');
+      notify(err instanceof Error ? err.message : 'Toggle error.');
     }
   };
 
@@ -700,82 +640,44 @@ export function AdminPortalPage() {
       return;
     }
 
-    const cleanAdminId = app.desiredAdminUsername.toLowerCase();
     try {
-      const batch = writeBatch(db);
-      let slotIndex = 0;
-
-      if (assignedRole === 'Super Admin') {
-        slotIndex = superAdminCount + 1;
-        batch.set(doc(db, 'admin_slots', `super_admin_${slotIndex}`), {
-          role: 'Super Admin',
-          slotIndex,
-          adminId: cleanAdminId,
-          assignedAt: serverTimestamp(),
-        });
-      } else if (assignedRole === 'Guild Master Admin Supervisor') {
-        slotIndex = gmSupervisorCount + 1;
-        batch.set(doc(db, 'admin_slots', `gms_${slotIndex}`), {
-          role: 'Guild Master Admin Supervisor',
-          slotIndex,
-          adminId: cleanAdminId,
-          assignedAt: serverTimestamp(),
-        });
+      const res = await fetch(`/api/admin/applications/${app.id}/resolve`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${authToken}`,
+        },
+        body: JSON.stringify({ approve: true, assignedRole }),
+      });
+      const data = (await res.json()) as { ok?: boolean; error?: string };
+      if (!res.ok || !data.ok) {
+        throw new Error(data.error || 'Failed to approve admin application.');
       }
-
-      batch.set(doc(db, 'admins', cleanAdminId), {
-        adminId: cleanAdminId,
-        username: app.desiredAdminUsername,
-        email: app.professionalEmail,
-        emailLower: app.professionalEmail.toLowerCase(),
-        authUid: app.applicantUid,
-        role: assignedRole,
-        slotIndex,
-        passwordHash: app.desiredPasswordHash,
-        active: true,
-        createdBy: adminProfile.username,
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      });
-
-      batch.set(doc(db, 'admins_by_uid', app.applicantUid), {
-        adminId: cleanAdminId,
-        username: app.desiredAdminUsername,
-        role: assignedRole,
-        active: true,
-        updatedAt: serverTimestamp(),
-      });
-
-      batch.update(doc(db, 'admin_applications', app.id), {
-        status: 'approved',
-        assignedRole,
-        reviewedBy: adminProfile.username,
-        updatedAt: serverTimestamp(),
-      });
-
-      await batch.commit();
-      await writeAuditLog(
-        'ADMIN_HIRED',
-        `${app.desiredAdminUsername} (${app.ign})`,
-        `Onboarded as ${assignedRole}`
-      );
+      await loadDashboard();
       notify(`Onboarded ${app.desiredAdminUsername} as ${assignedRole}.`);
     } catch (err) {
-      handleFirestoreError(err, OperationType.WRITE, `admins/${cleanAdminId}`);
+      notify(err instanceof Error ? err.message : 'Onboarding error.');
     }
   };
 
   const handleRejectAdminApp = async (app: AdminApplication) => {
     try {
-      await updateDoc(doc(db, 'admin_applications', app.id), {
-        status: 'rejected',
-        reviewedBy: adminProfile.username,
-        updatedAt: serverTimestamp(),
+      const res = await fetch(`/api/admin/applications/${app.id}/resolve`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${authToken}`,
+        },
+        body: JSON.stringify({ approve: false }),
       });
-      await writeAuditLog('ADMIN_APP_REJECTED', app.desiredAdminUsername, `Application declined.`);
+      const data = (await res.json()) as { ok?: boolean; error?: string };
+      if (!res.ok || !data.ok) {
+        throw new Error(data.error || 'Failed to reject application.');
+      }
+      await loadDashboard();
       notify(`Rejected admin application from ${app.realFullName}.`);
     } catch (err) {
-      handleFirestoreError(err, OperationType.UPDATE, `admin_applications/${app.id}`);
+      notify(err instanceof Error ? err.message : 'Rejection error.');
     }
   };
 
@@ -786,81 +688,153 @@ export function AdminPortalPage() {
       return;
     }
     try {
-      const promoId = `promo_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
-      await setDoc(doc(db, 'promotion_requests', promoId), {
-        staffUid: firebaseUser.uid,
-        staffAdminId: adminProfile.adminId,
-        staffUsername: adminProfile.username,
-        currentRole: adminProfile.role,
-        requestedRole: promoRequestedRole,
-        justification: promoJustification.trim(),
-        status: 'pending',
-        reviewedBy: '',
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
+      const res = await fetch('/api/admin/promotions', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${authToken}`,
+        },
+        body: JSON.stringify({
+          requestedRole: promoRequestedRole,
+          justification: promoJustification.trim(),
+        }),
       });
-      await writeAuditLog('PROMOTION_REQUESTED', adminProfile.username, `Requested ${promoRequestedRole}`);
+      const data = (await res.json()) as { ok?: boolean; error?: string };
+      if (!res.ok || !data.ok) {
+        throw new Error(data.error || 'Failed to submit promotion request.');
+      }
       setPromoJustification('');
+      await loadDashboard();
       notify('Promotion request submitted for review.');
     } catch (err) {
-      handleFirestoreError(err, OperationType.CREATE, 'promotion_requests');
+      notify(err instanceof Error ? err.message : 'Promotion request error.');
     }
   };
 
   const handleResolvePromotion = async (promo: PromotionRequest, approve: boolean) => {
     try {
-      const batch = writeBatch(db);
-      batch.update(doc(db, 'promotion_requests', promo.id), {
-        status: approve ? 'approved' : 'rejected',
-        reviewedBy: adminProfile.username,
-        updatedAt: serverTimestamp(),
+      const res = await fetch(`/api/admin/promotions/${promo.id}/resolve`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${authToken}`,
+        },
+        body: JSON.stringify({ approve }),
       });
-      if (approve) {
-        batch.update(doc(db, 'admins', promo.staffAdminId), {
-          role: promo.requestedRole,
-          updatedAt: serverTimestamp(),
-        });
-        batch.update(doc(db, 'admins_by_uid', promo.staffUid), {
-          role: promo.requestedRole,
-          updatedAt: serverTimestamp(),
-        });
+      const data = (await res.json()) as { ok?: boolean; error?: string };
+      if (!res.ok || !data.ok) {
+        throw new Error(data.error || 'Failed to resolve promotion request.');
       }
-      await batch.commit();
-      await writeAuditLog(
-        approve ? 'PROMOTION_APPROVED' : 'PROMOTION_REJECTED',
-        promo.staffUsername,
-        `Requested role: ${promo.requestedRole}`
-      );
+      await loadDashboard();
       notify(`Promotion request ${approve ? 'approved' : 'rejected'}.`);
     } catch (err) {
-      handleFirestoreError(err, OperationType.UPDATE, `promotion_requests/${promo.id}`);
+      notify(err instanceof Error ? err.message : 'Promotion update error.');
+    }
+  };
+
+  const handleDirectPromoteAdmin = async (admin: AdminAccount) => {
+    if (!isSuperAdmin) return;
+    const nextRole = directPromoteRoles[admin.adminId] || admin.role;
+    if (nextRole === admin.role) {
+      notify(`Select a different rank for ${admin.username} before promoting.`);
+      return;
+    }
+    if (nextRole === 'Super Admin' && superAdminCount >= 2) {
+      notify('Super Admin limit reached (Max 2 slots total).');
+      return;
+    }
+    if (nextRole === 'Guild Master Admin Supervisor' && gmSupervisorCount >= 3) {
+      notify('Guild Master Admin Supervisor limit reached (Max 3 slots total).');
+      return;
+    }
+    setPromotingAdminId(admin.adminId);
+    try {
+      const res = await fetch(`/api/admin/staff/${encodeURIComponent(admin.adminId)}/role`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${authToken}`,
+        },
+        body: JSON.stringify({ role: nextRole }),
+      });
+      const data = (await res.json()) as { ok?: boolean; error?: string };
+      if (!res.ok || !data.ok) {
+        throw new Error(data.error || 'Failed to update staff role.');
+      }
+      await loadDashboard();
+      notify(`Directly promoted ${admin.username} to ${nextRole}.`);
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'Direct promotion error.');
+    } finally {
+      setPromotingAdminId(null);
+    }
+  };
+
+  const handleConfirmStaffRemoval = async () => {
+    if (!isSuperAdmin || !staffActionTarget) return;
+    const { admin, mode } = staffActionTarget;
+    setStaffActionBusy(true);
+    try {
+      const endpoint =
+        mode === 'revoke'
+          ? `/api/admin/staff/${encodeURIComponent(admin.adminId)}/revoke`
+          : `/api/admin/staff/${encodeURIComponent(admin.adminId)}`;
+      const res = await fetch(endpoint, {
+        method: mode === 'revoke' ? 'POST' : 'DELETE',
+        headers: {
+          Authorization: `Bearer ${authToken}`,
+        },
+      });
+      const data = (await res.json()) as { ok?: boolean; error?: string };
+      if (!res.ok || !data.ok) {
+        throw new Error(data.error || 'Failed to update admin account.');
+      }
+      setStaffActionTarget(null);
+      await loadDashboard();
+      notify(
+        mode === 'revoke'
+          ? `Removed ${admin.username} from ${admin.role} and revoked admin access.`
+          : `Permanently deleted admin account ${admin.username} (${admin.adminId}).`
+      );
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'Admin removal error.');
+    } finally {
+      setStaffActionBusy(false);
     }
   };
 
   const handleSaveServerSettings = async (e: React.FormEvent) => {
     e.preventDefault();
     try {
-      await updateDoc(doc(db, 'server_config', 'public'), {
-        serverOnline: editOnline,
-        onlinePlayers: Math.max(0, Number(editPlayerCount) || 0),
-        maxPlayers: Math.max(1, Number(editMaxPlayers) || 100),
-        motd: editMotd.trim(),
-        updatedAt: serverTimestamp(),
-        updatedBy: adminProfile.username,
+      const res = await fetch('/api/admin/server-config', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${authToken}`,
+        },
+        body: JSON.stringify({
+          serverOnline: editOnline,
+          onlinePlayers: Math.max(0, Number(editPlayerCount) || 0),
+          maxPlayers: Math.max(1, Number(editMaxPlayers) || 100),
+          motd: editMotd.trim(),
+          ...(isSuperAdmin
+            ? {
+                serverIp: editServerIp.trim(),
+                serverPort: editServerPort.trim(),
+                serverVersion: editServerVersion.trim(),
+              }
+            : {}),
+        }),
       });
-
-      if (isSuperAdmin) {
-        await setDoc(doc(db, 'server_config', 'private'), {
-          serverIp: editServerIp.trim(),
-          serverPort: editServerPort.trim(),
-          serverVersion: editServerVersion.trim(),
-          updatedAt: serverTimestamp(),
-        });
+      const data = (await res.json()) as { ok?: boolean; error?: string };
+      if (!res.ok || !data.ok) {
+        throw new Error(data.error || 'Failed to save server configuration.');
       }
-      await writeAuditLog('SERVER_CONFIG_UPDATED', 'server_config', 'Updated realm status & connection info');
-      notify('Server settings updated in Firestore.');
+      await refreshPublicData();
+      await loadDashboard();
+      notify('Realm status and server settings updated.');
     } catch (err) {
-      handleFirestoreError(err, OperationType.UPDATE, 'server_config');
+      notify(err instanceof Error ? err.message : 'Configuration save error.');
     }
   };
 
@@ -1499,18 +1473,7 @@ export function AdminPortalPage() {
                     {canModeratePosts && (
                       <button
                         type="button"
-                        onClick={async () => {
-                          if (post.storagePath) {
-                            try {
-                              await deleteObject(ref(storage, post.storagePath));
-                            } catch {
-                              // ignore storage miss
-                            }
-                          }
-                          await deleteDoc(doc(db, 'community_posts', post.id));
-                          await writeAuditLog('POST_MODERATED_DELETE', post.title, `Removed post by ${post.authorName}`);
-                          notify(`Deleted community post "${post.title}".`);
-                        }}
+                        onClick={() => void handleDeleteCommunityPost(post.id, post.title, post.storagePath)}
                         className="p-1.5 bg-[#DC2626]/20 border border-[#DC2626]/60 text-[#FCA5A5] cursor-pointer"
                         title="Delete Post"
                       >
@@ -2032,37 +1995,177 @@ export function AdminPortalPage() {
 
           {/* Active Staff Roster */}
           <section className="space-y-4">
-            <h2 className="font-pixel text-lg text-white flex items-center gap-2">
-              <Users className="w-5 h-5 text-[#FFB703]" />
-              Active Staff Roster ({adminsList.length})
-            </h2>
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+              <h2 className="font-pixel text-lg text-white flex items-center gap-2">
+                <Users className="w-5 h-5 text-[#FFB703]" />
+                Active Staff Roster ({adminsList.filter((a) => a.active).length} active)
+              </h2>
+              {isSuperAdmin && (
+                <span className="text-xs text-[#38B000] font-semibold">
+                  Super Admin Control: Promote, remove from role, or delete admin accounts
+                </span>
+              )}
+            </div>
             <div className="voxel-panel overflow-x-auto">
               <table className="w-full text-left text-xs">
                 <thead className="border-b border-[#2B3036] bg-[#14171A] text-[#8A97A3]">
                   <tr>
                     <th className="py-3 px-4">Username</th>
                     <th className="py-3 px-4">Admin ID</th>
-                    <th className="py-3 px-4">Role</th>
+                    <th className="py-3 px-4">Role / Status</th>
                     <th className="py-3 px-4">Email</th>
                     <th className="py-3 px-4">Onboarded By</th>
+                    {isSuperAdmin && <th className="py-3 px-4 text-right">Super Admin Actions</th>}
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-[#22272C]">
-                  {adminsList.map((a) => (
-                    <tr key={a.id}>
-                      <td className="py-3 px-4 font-bold text-white flex items-center gap-1.5">
-                        <Shield className="w-3.5 h-3.5 text-[#FFB703]" />
-                        {a.username}
-                      </td>
-                      <td className="py-3 px-4 font-mono text-[#38B000]">{a.adminId}</td>
-                      <td className="py-3 px-4 text-[#FFB703] font-semibold">{a.role}</td>
-                      <td className="py-3 px-4 text-[#9AA6B2]">{a.email}</td>
-                      <td className="py-3 px-4 text-[#8A97A3]">{a.createdBy}</td>
-                    </tr>
-                  ))}
+                  {adminsList.map((a) => {
+                    const selectedRole = directPromoteRoles[a.adminId] ?? a.role;
+                    const isSelf = a.adminId === adminProfile.adminId;
+                    return (
+                      <tr key={a.id} className={!a.active ? 'opacity-65' : ''}>
+                        <td className="py-3 px-4 font-bold text-white flex items-center gap-1.5">
+                          <Shield className={`w-3.5 h-3.5 ${a.active ? 'text-[#FFB703]' : 'text-[#788591]'}`} />
+                          {a.username}
+                        </td>
+                        <td className="py-3 px-4 font-mono text-[#38B000]">{a.adminId}</td>
+                        <td className="py-3 px-4 font-semibold">
+                          {a.active ? (
+                            <span className="text-[#FFB703]">{a.role}</span>
+                          ) : (
+                            <span className="px-2 py-0.5 bg-[#DC2626]/15 border border-[#DC2626]/60 text-[#FCA5A5]">
+                              Removed ({a.role})
+                            </span>
+                          )}
+                        </td>
+                        <td className="py-3 px-4 text-[#9AA6B2]">{a.email}</td>
+                        <td className="py-3 px-4 text-[#8A97A3]">{a.createdBy}</td>
+                        {isSuperAdmin && (
+                          <td className="py-3 px-4 text-right">
+                            {isSelf ? (
+                              <span className="text-[11px] text-[#788591] font-mono">
+                                Current Session
+                              </span>
+                            ) : (
+                              <div className="inline-flex flex-wrap items-center justify-end gap-2">
+                                {a.active && (
+                                  <>
+                                    <select
+                                      value={selectedRole}
+                                      onChange={(e) =>
+                                        setDirectPromoteRoles((prev) => ({
+                                          ...prev,
+                                          [a.adminId]: e.target.value as AdminRole,
+                                        }))
+                                      }
+                                      className="voxel-input px-2.5 py-1.5 text-xs"
+                                    >
+                                      {ADMIN_ROLES.map((r) => (
+                                        <option key={r} value={r}>
+                                          {r}
+                                        </option>
+                                      ))}
+                                    </select>
+                                    <button
+                                      type="button"
+                                      disabled={
+                                        promotingAdminId === a.adminId || selectedRole === a.role
+                                      }
+                                      onClick={() => void handleDirectPromoteAdmin(a)}
+                                      className="voxel-btn-gold px-3 py-1.5 text-xs font-bold cursor-pointer disabled:opacity-50"
+                                    >
+                                      {promotingAdminId === a.adminId ? 'Saving...' : 'Promote'}
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => setStaffActionTarget({ admin: a, mode: 'revoke' })}
+                                      className="px-2.5 py-1.5 bg-[#FFB703]/15 border border-[#FFB703]/50 text-[#FFB703] text-xs font-semibold inline-flex items-center gap-1 cursor-pointer hover:bg-[#FFB703]/25"
+                                      title="Remove from admin role"
+                                    >
+                                      <UserMinus className="w-3.5 h-3.5" />
+                                      Remove
+                                    </button>
+                                  </>
+                                )}
+                                <button
+                                  type="button"
+                                  onClick={() => setStaffActionTarget({ admin: a, mode: 'delete' })}
+                                  className="px-2.5 py-1.5 bg-[#DC2626]/20 border border-[#DC2626]/60 text-[#FCA5A5] text-xs font-semibold inline-flex items-center gap-1 cursor-pointer hover:bg-[#DC2626]/30"
+                                  title="Delete admin account permanently"
+                                >
+                                  <Trash2 className="w-3.5 h-3.5" />
+                                  Delete Account
+                                </button>
+                              </div>
+                            )}
+                          </td>
+                        )}
+                      </tr>
+                    );
+                  })}
                 </tbody>
               </table>
             </div>
+
+            {staffActionTarget && (
+              <div className="fixed inset-0 z-50 bg-black/80 flex items-center justify-center p-4">
+                <div className="voxel-panel-elevated w-full max-w-md p-6 space-y-4 border-2 border-[#DC2626]/60">
+                  <div className="flex items-center gap-2 text-[#FCA5A5]">
+                    {staffActionTarget.mode === 'revoke' ? (
+                      <UserMinus className="w-5 h-5 text-[#FFB703]" />
+                    ) : (
+                      <Trash2 className="w-5 h-5 text-[#FCA5A5]" />
+                    )}
+                    <h3 className="font-pixel text-base text-white">
+                      {staffActionTarget.mode === 'revoke'
+                        ? 'Remove Admin Privileges'
+                        : 'Delete Admin Account'}
+                    </h3>
+                  </div>
+                  <p className="text-xs text-[#CFD8DC] leading-relaxed">
+                    {staffActionTarget.mode === 'revoke' ? (
+                      <>
+                        Remove <strong className="text-white">{staffActionTarget.admin.username}</strong> (@
+                        <span className="font-mono">{staffActionTarget.admin.adminId}</span>) from{' '}
+                        <strong className="text-[#FFB703]">{staffActionTarget.admin.role}</strong> and immediately revoke their Admin Portal access?
+                      </>
+                    ) : (
+                      <>
+                        Permanently delete the admin account for{' '}
+                        <strong className="text-white">{staffActionTarget.admin.username}</strong> (@
+                        <span className="font-mono">{staffActionTarget.admin.adminId}</span>)? They will lose all staff access and their credentials will be removed.
+                      </>
+                    )}
+                  </p>
+                  <div className="flex justify-end gap-2 pt-2">
+                    <button
+                      type="button"
+                      disabled={staffActionBusy}
+                      onClick={() => setStaffActionTarget(null)}
+                      className="voxel-btn-slate px-4 py-2 text-xs font-semibold cursor-pointer"
+                    >
+                      Cancel
+                    </button>
+                    <button
+                      type="button"
+                      disabled={staffActionBusy}
+                      onClick={() => void handleConfirmStaffRemoval()}
+                      className={`px-4 py-2 text-xs font-bold border cursor-pointer disabled:opacity-60 ${
+                        staffActionTarget.mode === 'revoke'
+                          ? 'bg-[#FFB703] text-[#1A1200] border-[#FFD166]'
+                          : 'bg-[#DC2626] text-white border-[#EF4444]'
+                      }`}
+                    >
+                      {staffActionBusy
+                        ? 'Processing...'
+                        : staffActionTarget.mode === 'revoke'
+                        ? 'Confirm Remove'
+                        : 'Delete Account'}
+                    </button>
+                  </div>
+                </div>
+              </div>
+            )}
           </section>
         </div>
       )}

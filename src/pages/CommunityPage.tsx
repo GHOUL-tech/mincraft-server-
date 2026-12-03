@@ -1,14 +1,4 @@
-import React, { useEffect, useState } from 'react';
-import {
-  collection,
-  doc,
-  getDoc,
-  onSnapshot,
-  orderBy,
-  query,
-  serverTimestamp,
-  writeBatch,
-} from 'firebase/firestore';
+import React, { useCallback, useEffect, useState } from 'react';
 import { getDownloadURL, ref, uploadBytes } from 'firebase/storage';
 import {
   Flag,
@@ -21,11 +11,14 @@ import {
   X,
 } from 'lucide-react';
 import { useApp } from '../context/AppContext';
-import { OperationType, db, handleFirestoreError, storage } from '../lib/firebase';
+import { storage } from '../lib/firebase';
 import { CommunityPost, PostComment } from '../types';
 
 function formatDate(ts: unknown): string {
   if (!ts) return 'Just now';
+  if (typeof ts === 'number') {
+    return new Date(ts).toLocaleDateString('en-US', { month: 'short', day: 'numeric' });
+  }
   if (typeof ts === 'object' && ts !== null && 'toDate' in ts && typeof (ts as { toDate: () => Date }).toDate === 'function') {
     return (ts as { toDate: () => Date }).toDate().toLocaleDateString('en-US', {
       month: 'short',
@@ -35,24 +28,35 @@ function formatDate(ts: unknown): string {
   return 'Just now';
 }
 
+function fileToDataUrl(file: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result || ''));
+    reader.onerror = () => reject(new Error('Failed to read image file.'));
+    reader.readAsDataURL(file);
+  });
+}
+
 function PostCard({
   post,
   canInteract,
   isAdminMode,
-  userUid,
-  displayName,
+  authToken,
+  onRefresh,
   onReport,
   onRequireAuth,
 }: {
   post: CommunityPost;
   canInteract: boolean;
   isAdminMode: boolean;
-  userUid: string | null;
-  displayName: string;
+  authToken: string | null;
+  onRefresh: () => Promise<void>;
   onReport: (post: CommunityPost) => void;
   onRequireAuth: () => void;
 }) {
   const [liked, setLiked] = useState(false);
+  const [likesCount, setLikesCount] = useState(post.likesCount);
+  const [commentsCount, setCommentsCount] = useState(post.commentsCount);
   const [commentsOpen, setCommentsOpen] = useState(false);
   const [comments, setComments] = useState<PostComment[]>([]);
   const [commentText, setCommentText] = useState('');
@@ -60,72 +64,46 @@ function PostCard({
   const [busyComment, setBusyComment] = useState(false);
 
   useEffect(() => {
-    if (!userUid) {
-      setLiked(false);
-      return;
+    setLikesCount(post.likesCount);
+    setCommentsCount(post.commentsCount);
+  }, [post.likesCount, post.commentsCount]);
+
+  const loadComments = useCallback(async () => {
+    try {
+      const res = await fetch(`/api/community/posts/${post.id}/comments`);
+      if (res.ok) {
+        const data = (await res.json()) as { comments?: PostComment[] };
+        if (Array.isArray(data.comments)) setComments(data.comments);
+      }
+    } catch {
+      // ignore
     }
-    let mounted = true;
-    getDoc(doc(db, 'community_posts', post.id, 'likes', userUid))
-      .then((snap) => {
-        if (mounted) setLiked(snap.exists());
-      })
-      .catch(() => {
-        // Ignore read error if offline
-      });
-    return () => {
-      mounted = false;
-    };
-  }, [post.id, userUid]);
+  }, [post.id]);
 
   useEffect(() => {
-    if (!commentsOpen) return;
-    const q = query(
-      collection(db, 'community_posts', post.id, 'comments'),
-      orderBy('createdAt', 'asc')
-    );
-    const unsub = onSnapshot(
-      q,
-      (snap) => {
-        setComments(snap.docs.map((d) => ({ id: d.id, ...d.data() } as PostComment)));
-      },
-      (err) => {
-        handleFirestoreError(err, OperationType.LIST, `community_posts/${post.id}/comments`);
-      }
-    );
-    return () => unsub();
-  }, [commentsOpen, post.id]);
+    if (commentsOpen) {
+      void loadComments();
+    }
+  }, [commentsOpen, loadComments]);
 
   const handleToggleLike = async () => {
-    if (!canInteract || !userUid) {
+    if (!canInteract || !authToken) {
       onRequireAuth();
       return;
     }
     if (busyLike) return;
     setBusyLike(true);
     try {
-      const likeRef = doc(db, 'community_posts', post.id, 'likes', userUid);
-      const postRef = doc(db, 'community_posts', post.id);
-      const batch = writeBatch(db);
-      if (liked) {
-        batch.delete(likeRef);
-        batch.update(postRef, {
-          likesCount: Math.max(0, post.likesCount - 1),
-          updatedAt: serverTimestamp(),
-        });
-      } else {
-        batch.set(likeRef, {
-          uid: userUid,
-          createdAt: serverTimestamp(),
-        });
-        batch.update(postRef, {
-          likesCount: post.likesCount + 1,
-          updatedAt: serverTimestamp(),
-        });
+      const res = await fetch(`/api/community/posts/${post.id}/like`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${authToken}` },
+      });
+      if (res.ok) {
+        const data = (await res.json()) as { liked: boolean; likesCount: number };
+        setLiked(data.liked);
+        setLikesCount(data.likesCount);
+        await onRefresh();
       }
-      await batch.commit();
-      setLiked(!liked);
-    } catch (err) {
-      handleFirestoreError(err, OperationType.UPDATE, `community_posts/${post.id}`);
     } finally {
       setBusyLike(false);
     }
@@ -133,7 +111,7 @@ function PostCard({
 
   const handleAddComment = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!canInteract || !userUid) {
+    if (!canInteract || !authToken) {
       onRequireAuth();
       return;
     }
@@ -141,25 +119,21 @@ function PostCard({
     if (!clean) return;
     setBusyComment(true);
     try {
-      const commentId = `c_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
-      const commentRef = doc(db, 'community_posts', post.id, 'comments', commentId);
-      const postRef = doc(db, 'community_posts', post.id);
-      const batch = writeBatch(db);
-      batch.set(commentRef, {
-        authorUid: userUid,
-        authorName: isAdminMode ? 'Admin Team' : displayName,
-        authorBadge: isAdminMode ? 'Admin Team' : 'Member',
-        text: clean.slice(0, 800),
-        createdAt: serverTimestamp(),
+      const res = await fetch(`/api/community/posts/${post.id}/comments`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${authToken}`,
+        },
+        body: JSON.stringify({ text: clean }),
       });
-      batch.update(postRef, {
-        commentsCount: post.commentsCount + 1,
-        updatedAt: serverTimestamp(),
-      });
-      await batch.commit();
-      setCommentText('');
-    } catch (err) {
-      handleFirestoreError(err, OperationType.CREATE, `community_posts/${post.id}/comments`);
+      if (res.ok) {
+        const data = (await res.json()) as { commentsCount: number };
+        setCommentsCount(data.commentsCount);
+        setCommentText('');
+        await loadComments();
+        await onRefresh();
+      }
     } finally {
       setBusyComment(false);
     }
@@ -209,7 +183,7 @@ function PostCard({
                 }`}
               >
                 <Heart className={`w-4 h-4 ${liked ? 'fill-[#38B000]' : ''}`} />
-                <span className="tabular-nums">{post.likesCount}</span>
+                <span className="tabular-nums">{likesCount}</span>
               </button>
 
               <button
@@ -218,7 +192,7 @@ function PostCard({
                 className="inline-flex items-center gap-1.5 text-xs font-semibold text-[#9AA6B2] hover:text-white cursor-pointer"
               >
                 <MessageSquare className="w-4 h-4" />
-                <span className="tabular-nums">{post.commentsCount}</span>
+                <span className="tabular-nums">{commentsCount}</span>
               </button>
             </div>
 
@@ -294,10 +268,12 @@ function PostCard({
 export function CommunityPage() {
   const {
     communityPosts,
+    authToken,
     firebaseUser,
     playerProfile,
     adminProfile,
     isAdminSessionActive,
+    refreshPublicData,
     setPage,
   } = useApp();
 
@@ -312,21 +288,14 @@ export function CommunityPage() {
   const [reportReason, setReportReason] = useState('');
   const [reportNotice, setReportNotice] = useState('');
 
-  const isActivePlayer = Boolean(firebaseUser && playerProfile && playerProfile.status === 'active');
-  const isActiveAdmin = Boolean(firebaseUser && adminProfile && adminProfile.active);
-  const canInteract = isActivePlayer || isActiveAdmin;
+  const isActivePlayer = Boolean((authToken || firebaseUser) && playerProfile && playerProfile.status === 'active');
+  const isActiveAdmin = Boolean((authToken || firebaseUser) && adminProfile && adminProfile.active);
+  const canInteract = (isActivePlayer || isActiveAdmin) && Boolean(authToken);
   const postAsAdminTeam = Boolean(isActiveAdmin && (isAdminSessionActive || !isActivePlayer));
-
-  const displayName = postAsAdminTeam
-    ? 'Admin Team'
-    : playerProfile?.ocName || adminProfile?.username || 'Member';
-  const displayIgn = postAsAdminTeam
-    ? 'AdminTeam'
-    : playerProfile?.ign || adminProfile?.adminId || 'Staff';
 
   const handleUploadSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!canInteract || !firebaseUser) return;
+    if (!canInteract || !authToken) return;
     if (!file) {
       setUploadError('Please select a screenshot image to upload.');
       return;
@@ -335,43 +304,65 @@ export function CommunityPage() {
     setUploading(true);
     setUploadError('');
     try {
-      const safeName = file.name.replace(/[^a-zA-Z0-9._-]/g, '_');
-      const storagePath = `community/${firebaseUser.uid}/${Date.now()}_${safeName}`;
-      const storageRef = ref(storage, storagePath);
-      await uploadBytes(storageRef, file);
-      const imageUrl = await getDownloadURL(storageRef);
+      let imageUrl = '';
+      let storagePath = '';
 
-      const postId = `post_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
-      const batch = writeBatch(db);
-      batch.set(doc(db, 'community_posts', postId), {
-        authorUid: firebaseUser.uid,
-        authorName: displayName,
-        authorIgn: displayIgn,
-        authorBadge: postAsAdminTeam ? 'Admin Team' : 'Member',
-        title: title.trim().slice(0, 120),
-        caption: caption.trim().slice(0, 1000),
-        imageUrl,
-        storagePath,
-        likesCount: 0,
-        commentsCount: 0,
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
+      if (firebaseUser) {
+        try {
+          const safeName = file.name.replace(/[^a-zA-Z0-9._-]/g, '_');
+          storagePath = `community/${firebaseUser.uid}/${Date.now()}_${safeName}`;
+          const storageRef = ref(storage, storagePath);
+          await uploadBytes(storageRef, file);
+          imageUrl = await getDownloadURL(storageRef);
+        } catch {
+          imageUrl = '';
+          storagePath = '';
+        }
+      }
+
+      if (!imageUrl) {
+        const dataUrl = await fileToDataUrl(file);
+        const upRes = await fetch('/api/community/upload', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${authToken}`,
+          },
+          body: JSON.stringify({ dataUrl }),
+        });
+        const upJson = (await upRes.json()) as { imageUrl?: string; storagePath?: string; error?: string };
+        if (!upRes.ok || !upJson.imageUrl) {
+          throw new Error(upJson.error || 'Image upload failed.');
+        }
+        imageUrl = upJson.imageUrl;
+        storagePath = upJson.storagePath || '';
+      }
+
+      const postRes = await fetch('/api/community/posts', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${authToken}`,
+        },
+        body: JSON.stringify({
+          title: title.trim(),
+          caption: caption.trim(),
+          imageUrl,
+          storagePath,
+        }),
       });
-      await batch.commit();
+      const postJson = (await postRes.json()) as { ok?: boolean; error?: string };
+      if (!postRes.ok || !postJson.ok) {
+        throw new Error(postJson.error || 'Failed to publish post.');
+      }
 
+      await refreshPublicData();
       setTitle('');
       setCaption('');
       setFile(null);
       setShowUploadModal(false);
     } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Upload failed.';
-      if (msg.includes('storage/')) {
-        setUploadError(
-          `Firebase Storage upload failed (${msg}). Ensure Firebase Storage is enabled in Firebase Console and storage.rules are deployed.`
-        );
-      } else {
-        setUploadError(msg);
-      }
+      setUploadError(err instanceof Error ? err.message : 'Upload failed.');
     } finally {
       setUploading(false);
     }
@@ -379,36 +370,28 @@ export function CommunityPage() {
 
   const handleReportSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!reportingPost || !firebaseUser || !canInteract) return;
+    if (!reportingPost || !authToken) return;
     if (reportReason.trim().length < 5) {
       setReportNotice('Please describe the issue in at least 5 characters.');
       return;
     }
 
-    try {
-      const reportId = `rep_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
-      const batch = writeBatch(db);
-      batch.set(doc(db, 'reports', reportId), {
+    const res = await fetch('/api/community/reports', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${authToken}`,
+      },
+      body: JSON.stringify({
         postId: reportingPost.id,
-        postTitle: reportingPost.title.slice(0, 120),
-        postAuthorName: reportingPost.authorName.slice(0, 60),
-        postImageUrl: reportingPost.imageUrl.slice(0, 1000),
-        postStoragePath: (reportingPost.storagePath || '').slice(0, 300),
-        reporterUid: firebaseUser.uid,
-        reporterName: displayName.slice(0, 60),
-        reason: reportReason.trim().slice(0, 500),
-        status: 'open',
-        resolvedBy: '',
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      });
-      await batch.commit();
+        reason: reportReason.trim(),
+      }),
+    });
+    if (res.ok) {
       setReportingPost(null);
       setReportReason('');
       setReportNotice('Report sent to the Admin moderation queue.');
       setTimeout(() => setReportNotice(''), 4000);
-    } catch (err) {
-      handleFirestoreError(err, OperationType.CREATE, 'reports');
     }
   };
 
@@ -455,7 +438,7 @@ export function CommunityPage() {
             <div className="space-y-1">
               <h2 className="font-pixel text-lg text-white">Community Feed Ready for Screenshots</h2>
               <p className="text-sm text-[#9AA6B2]">
-                No player builds have been uploaded to Firestore yet. Approved members can share the first realm screenshot above.
+                No player builds have been uploaded yet. Approved members can share the first realm screenshot above.
               </p>
             </div>
           </div>
@@ -501,8 +484,8 @@ export function CommunityPage() {
               post={post}
               canInteract={canInteract}
               isAdminMode={postAsAdminTeam}
-              userUid={firebaseUser?.uid || null}
-              displayName={displayName}
+              authToken={authToken}
+              onRefresh={refreshPublicData}
               onReport={(p) => setReportingPost(p)}
               onRequireAuth={() => setPage('auth')}
             />
@@ -559,7 +542,7 @@ export function CommunityPage() {
 
               <div className="space-y-1.5">
                 <label className="block text-xs font-semibold text-[#CBD5E1]">
-                  Screenshot Image (Firebase Storage)
+                  Screenshot Image
                 </label>
                 <label className="flex items-center justify-center gap-2 border-2 border-dashed border-[#323840] bg-[#14171A] hover:border-[#38B000] p-5 cursor-pointer text-xs text-[#B0BEC5]">
                   <Upload className="w-4 h-4 text-[#38B000]" />

@@ -1,7 +1,22 @@
 import { useApp } from '../context/AppContext';
 
 export function Footer() {
-  const { setPage } = useApp();
+  const {
+    setPage,
+    adminProfile,
+    isAdminSessionActive,
+    setAdminPortalUnlocked,
+    setShowAdminLoginModal,
+  } = useApp();
+
+  const openAdminEntry = () => {
+    setAdminPortalUnlocked(true);
+    if (isAdminSessionActive && adminProfile) {
+      setPage('admin-portal');
+    } else {
+      setShowAdminLoginModal(true);
+    }
+  };
 
   return (
     <footer className="border-t-2 border-[#22272C] bg-[#0E1012] mt-20">
@@ -9,7 +24,15 @@ export function Footer() {
         <div className="space-y-1.5">
           <p className="font-pixel text-sm text-[#ECEFF1]">The Lost Soles</p>
           <p className="text-xs text-[#8A97A3]">
-            Private whitelisted Minecraft survival realm. Not affiliated with Mojang AB.
+            Private whitelisted Minecraft survival{' '}
+            <button
+              type="button"
+              onClick={openAdminEntry}
+              className="text-[#8A97A3] hover:text-[#FFB703] transition-colors cursor-pointer"
+            >
+              realm
+            </button>
+            . Not affiliated with Mojang AB.
           </p>
         </div>
 

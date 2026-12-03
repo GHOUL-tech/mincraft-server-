@@ -1,12 +1,10 @@
 import React, { useState } from 'react';
-import { doc, serverTimestamp, setDoc } from 'firebase/firestore';
 import { ArrowLeft, CheckCircle2, Lock, ShieldCheck } from 'lucide-react';
 import { useApp } from '../context/AppContext';
 import { ALL_COUNTRIES } from '../lib/countries';
-import { OperationType, db, handleFirestoreError } from '../lib/firebase';
 
 export function JoinAdminPage() {
-  const { firebaseUser, playerProfile, serverConfigPublic, setPage } = useApp();
+  const { authToken, playerProfile, serverConfigPublic, setPage } = useApp();
 
   const [realFullName, setRealFullName] = useState('');
   const [languagesSpoken, setLanguagesSpoken] = useState('English');
@@ -49,7 +47,7 @@ export function JoinAdminPage() {
     );
   }
 
-  if (!firebaseUser || !playerProfile || playerProfile.status !== 'active') {
+  if (!authToken || !playerProfile || playerProfile.status !== 'active') {
     return (
       <div className="max-w-xl mx-auto px-4 py-16">
         <div className="voxel-panel p-8 text-center space-y-4">
@@ -94,20 +92,13 @@ export function JoinAdminPage() {
 
     setBusy(true);
     try {
-      const hashRes = await fetch('/api/auth/hash-password', {
+      const res = await fetch('/api/player/admin-application', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ password: desiredPassword }),
-      });
-      const hashJson = (await hashRes.json()) as { passwordHash?: string; error?: string };
-      if (!hashRes.ok || !hashJson.passwordHash) {
-        throw new Error(hashJson.error || 'Could not hash admin password.');
-      }
-
-      const appId = `app_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
-      try {
-        await setDoc(doc(db, 'admin_applications', appId), {
-          applicantUid: firebaseUser.uid,
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${authToken}`,
+        },
+        body: JSON.stringify({
           realFullName: realFullName.trim(),
           languagesSpoken: languagesSpoken.trim(),
           fluentEnglish: true,
@@ -119,18 +110,15 @@ export function JoinAdminPage() {
           whyAdmin: whyAdmin.trim(),
           education: education.trim(),
           desiredAdminUsername: desiredAdminUsername.trim(),
-          desiredPasswordHash: hashJson.passwordHash,
+          desiredPassword,
           moderationExperience: moderationExperience.trim(),
           hoursPerWeek: hoursPerWeek.trim(),
           scenarioResponse: scenarioResponse.trim(),
-          status: 'pending',
-          assignedRole: '',
-          reviewedBy: '',
-          createdAt: serverTimestamp(),
-          updatedAt: serverTimestamp(),
-        });
-      } catch (fsErr) {
-        handleFirestoreError(fsErr, OperationType.CREATE, `admin_applications/${appId}`);
+        }),
+      });
+      const json = (await res.json()) as { ok?: boolean; error?: string };
+      if (!res.ok || !json.ok) {
+        throw new Error(json.error || 'Failed to submit application.');
       }
 
       setSubmitted(true);

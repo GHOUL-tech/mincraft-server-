@@ -26,15 +26,10 @@ Recommended EmailJS template variables:
 - `{{server_name}}` — `The Lost Soles`
 
 ## 3. Initializing the Default Super Admin (`Rahin`) & `Admin Team` Profile
-1. Press **`Ctrl + Shift + M`** anywhere on the website to reveal the hidden **Admin Portal** gate.
+1. Click the word **`REALM`** in the hero subtitle on the Home page (or **`realm`** in the footer) to open the **Admin Portal** login modal.
 2. Enter:
    - **Admin ID:** `Rahin`
    - **Password:** `rahin5566` *(verified server-side via `scrypt`; override anytime via `SUPER_ADMIN_PASSWORD` env var)*
-3. Complete the Google Sign-In step using your project owner email (`rahinemployee@gmail.com`).
-4. On first sign-in, the app automatically initializes in Firestore:
-   - `admins/rahin` (`role: "Super Admin"`, `slotIndex: 1`)
-   - `admin_slots/super_admin_1` (enforcing max 2 Super Admin slots)
-   - `admins_by_uid/{uid}` (RBAC lookup for Firestore Security Rules)
-   - `server_config/public` & `server_config/private`
-   - Initial official `Admin Team` announcements in `news`
+3. Click **Unlock Admin Portal** to sign directly into the Command Center with Super Admin privileges (`max 2` Super Admin slots, `max 3` Guild Master Admin Supervisor slots).
+4. Approved players can sign in directly on the **Login / Register** page using their registered email and password.
 5. Any staff member commenting from **Admin Portal -> Post List** or publishing announcements automatically posts under the unified **`Admin Team`** badge.

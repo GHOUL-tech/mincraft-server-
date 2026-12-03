@@ -1,4 +1,3 @@
-import { useRef } from 'react';
 import { LogOut, Shield, User } from 'lucide-react';
 import { useApp } from '../context/AppContext';
 import { AppPage } from '../types';
@@ -7,34 +6,15 @@ export function Navbar() {
   const {
     page,
     setPage,
+    authToken,
     firebaseUser,
     playerProfile,
     adminProfile,
     isAdminSessionActive,
     adminPortalUnlocked,
-    setAdminPortalUnlocked,
     setShowAdminLoginModal,
     logoutAll,
   } = useApp();
-
-  const tapCountRef = useRef(0);
-  const lastTapRef = useRef(0);
-
-  const handleBrandClick = () => {
-    setPage('home');
-    const now = Date.now();
-    if (now - lastTapRef.current < 1500) {
-      tapCountRef.current += 1;
-    } else {
-      tapCountRef.current = 1;
-    }
-    lastTapRef.current = now;
-    if (tapCountRef.current >= 5) {
-      tapCountRef.current = 0;
-      setAdminPortalUnlocked(true);
-      setShowAdminLoginModal(true);
-    }
-  };
 
   const navItems: { id: AppPage; label: string }[] = [
     { id: 'home', label: 'Home' },
@@ -42,7 +22,7 @@ export function Navbar() {
     { id: 'community', label: 'Community' },
   ];
 
-  const isSignedIn = Boolean(firebaseUser && (playerProfile || adminProfile));
+  const isSignedIn = Boolean((authToken || firebaseUser) && (playerProfile || adminProfile));
 
   return (
     <header className="sticky top-0 z-40 bg-[#121212]/95 backdrop-blur border-b-2 border-[#262B31]">
@@ -50,7 +30,7 @@ export function Navbar() {
         {/* Zone 1: Brand wordmark */}
         <button
           type="button"
-          onClick={handleBrandClick}
+          onClick={() => setPage('home')}
           className="flex items-center gap-3 text-left whitespace-nowrap shrink-0 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#38B000]"
         >
           <span
@@ -101,7 +81,6 @@ export function Navbar() {
             </button>
           )}
 
-          {/* Secret Admin Portal button ONLY revealed after Ctrl + Shift + M or active Admin session */}
           {(adminPortalUnlocked || isAdminSessionActive) && (
             <button
               type="button"

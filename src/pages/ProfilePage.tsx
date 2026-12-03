@@ -1,13 +1,4 @@
-import React, { useEffect, useState } from 'react';
-import {
-  collection,
-  doc,
-  onSnapshot,
-  orderBy,
-  query,
-  serverTimestamp,
-  writeBatch,
-} from 'firebase/firestore';
+import React, { useCallback, useEffect, useState } from 'react';
 import {
   AlertOctagon,
   Ban,
@@ -24,11 +15,11 @@ import {
 } from 'lucide-react';
 import { useApp } from '../context/AppContext';
 import { getCountryFlag } from '../lib/countries';
-import { OperationType, db, handleFirestoreError } from '../lib/firebase';
 import { SupportMessage } from '../types';
 
 export function ProfilePage() {
   const {
+    authToken,
     firebaseUser,
     playerProfile,
     serverConfigPublic,
@@ -39,34 +30,35 @@ export function ProfilePage() {
   const [copiedField, setCopiedField] = useState<'ip' | 'code' | null>(null);
   const [revealCode, setRevealCode] = useState(false);
 
-  // Live Support Chat state
   const [messages, setMessages] = useState<SupportMessage[]>([]);
   const [chatInput, setChatInput] = useState('');
   const [sendingChat, setSendingChat] = useState(false);
 
-  useEffect(() => {
-    if (!firebaseUser || !playerProfile || playerProfile.status !== 'active') return;
-    const threadId = firebaseUser.uid;
-    const q = query(
-      collection(db, 'support_threads', threadId, 'messages'),
-      orderBy('createdAt', 'asc')
-    );
-    const unsub = onSnapshot(
-      q,
-      (snap) => {
-        setMessages(snap.docs.map((d) => ({ id: d.id, ...d.data() } as SupportMessage)));
-      },
-      (err) => {
-        // Ignore if thread does not exist yet
-        if (!err.message.includes('Missing or insufficient permissions')) {
-          handleFirestoreError(err, OperationType.LIST, `support_threads/${threadId}/messages`);
+  const fetchMessages = useCallback(async () => {
+    if (!authToken) return;
+    try {
+      const res = await fetch('/api/support/my-thread', {
+        headers: { Authorization: `Bearer ${authToken}` },
+      });
+      if (res.ok) {
+        const data = (await res.json()) as { messages?: SupportMessage[] };
+        if (Array.isArray(data.messages)) {
+          setMessages(data.messages);
         }
       }
-    );
-    return () => unsub();
-  }, [firebaseUser, playerProfile]);
+    } catch {
+      // ignore transient error
+    }
+  }, [authToken]);
 
-  if (!firebaseUser) {
+  useEffect(() => {
+    if (!authToken || !playerProfile || playerProfile.status !== 'active') return;
+    void fetchMessages();
+    const id = setInterval(() => void fetchMessages(), 5000);
+    return () => clearInterval(id);
+  }, [authToken, playerProfile, fetchMessages]);
+
+  if (!authToken && !firebaseUser) {
     return (
       <div className="max-w-xl mx-auto px-4 py-16">
         <div className="voxel-panel p-8 text-center space-y-4">
@@ -93,15 +85,14 @@ export function ProfilePage() {
           <Shield className="w-10 h-10 text-[#FFB703] mx-auto" />
           <h1 className="font-pixel text-xl text-white">Account Pending or Unregistered</h1>
           <p className="text-sm text-[#9AA6B2] leading-relaxed">
-            No approved player profile was found for{' '}
-            <span className="font-mono text-white">{firebaseUser.email}</span>. If you already submitted a whitelist application, an Admin will confirm your account within 1 to 5 working hours.
+            Your registration may still be under admin review. An admin will confirm your ID via email within 1 to 5 working hours.
           </p>
           <button
             type="button"
             onClick={() => setPage('auth')}
             className="voxel-btn-slate px-5 py-2.5 text-xs font-semibold cursor-pointer"
           >
-            Return to Registration
+            Return to Login / Register
           </button>
         </div>
       </div>
@@ -143,36 +134,21 @@ export function ProfilePage() {
   const handleSendChat = async (e: React.FormEvent) => {
     e.preventDefault();
     const clean = chatInput.trim();
-    if (!clean || !firebaseUser) return;
+    if (!clean || !authToken) return;
     setSendingChat(true);
     try {
-      const threadId = firebaseUser.uid;
-      const msgId = `msg_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
-      const batch = writeBatch(db);
-      batch.set(
-        doc(db, 'support_threads', threadId),
-        {
-          playerUid: firebaseUser.uid,
-          playerName: playerProfile.ocName,
-          playerIgn: playerProfile.ign,
-          lastMessage: clean.slice(0, 300),
-          unreadByAdmin: true,
-          createdAt: serverTimestamp(),
-          updatedAt: serverTimestamp(),
+      const res = await fetch('/api/support/my-thread/messages', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${authToken}`,
         },
-        { merge: true }
-      );
-      batch.set(doc(db, 'support_threads', threadId, 'messages', msgId), {
-        senderUid: firebaseUser.uid,
-        senderName: playerProfile.ocName,
-        senderType: 'player',
-        text: clean.slice(0, 1500),
-        createdAt: serverTimestamp(),
+        body: JSON.stringify({ text: clean }),
       });
-      await batch.commit();
-      setChatInput('');
-    } catch (err) {
-      handleFirestoreError(err, OperationType.CREATE, `support_threads/${firebaseUser.uid}/messages`);
+      if (res.ok) {
+        setChatInput('');
+        await fetchMessages();
+      }
     } finally {
       setSendingChat(false);
     }
@@ -219,7 +195,6 @@ export function ProfilePage() {
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-8 items-start">
         {/* Left Column: Private Server Access + Policies */}
         <div className="lg:col-span-7 space-y-8">
-          {/* Private Server Access Box */}
           <section className="voxel-panel-elevated p-6 sm:p-7 space-y-5 border-2 border-[#38B000]/60">
             <div className="flex items-center justify-between gap-4 border-b border-[#2B3036] pb-3">
               <div className="flex items-center gap-2 text-[#66E32B]">
@@ -304,7 +279,6 @@ export function ProfilePage() {
             </div>
           </section>
 
-          {/* Mandatory Server Policies & Terms */}
           <section className="voxel-panel p-6 sm:p-7 space-y-5">
             <div className="flex items-center gap-2 border-b border-[#2B3036] pb-3">
               <AlertOctagon className="w-5 h-5 text-[#FFB703]" />

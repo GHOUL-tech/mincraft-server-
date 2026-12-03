@@ -1,22 +1,20 @@
 import React, { useState } from 'react';
-import { KeyRound, ShieldAlert, X } from 'lucide-react';
+import { ShieldAlert, X } from 'lucide-react';
 import { useApp } from '../context/AppContext';
 
 export function SecretAdminModal() {
   const {
     showAdminLoginModal,
     setShowAdminLoginModal,
-    firebaseUser,
     adminProfile,
+    isAdminSessionActive,
     setPage,
-    signInWithGoogle,
     verifyAndUnlockAdmin,
   } = useApp();
 
   const [adminId, setAdminId] = useState('');
   const [password, setPassword] = useState('');
   const [statusMessage, setStatusMessage] = useState('');
-  const [needsGoogle, setNeedsGoogle] = useState(false);
   const [submitting, setSubmitting] = useState(false);
 
   if (!showAdminLoginModal) return null;
@@ -29,36 +27,12 @@ export function SecretAdminModal() {
       const result = await verifyAndUnlockAdmin(adminId, password);
       if (!result.ok) {
         setStatusMessage(result.message);
-        setNeedsGoogle(Boolean(result.needsGoogleAuth));
       } else {
         setAdminId('');
         setPassword('');
-        setNeedsGoogle(false);
       }
     } catch (err) {
       setStatusMessage(err instanceof Error ? err.message : 'Authentication failed.');
-    } finally {
-      setSubmitting(false);
-    }
-  };
-
-  const handleGoogleConnect = async () => {
-    setSubmitting(true);
-    setStatusMessage('');
-    try {
-      await signInWithGoogle();
-      setNeedsGoogle(false);
-      // Automatically complete admin verification if credentials were already entered
-      if (adminId.trim() && password) {
-        const result = await verifyAndUnlockAdmin(adminId, password);
-        if (!result.ok) {
-          setStatusMessage(result.message);
-        }
-      } else {
-        setStatusMessage('Firebase session connected. Click Unlock Admin Portal to continue.');
-      }
-    } catch (err) {
-      setStatusMessage(err instanceof Error ? err.message : 'Google Sign-In failed.');
     } finally {
       setSubmitting(false);
     }
@@ -79,7 +53,7 @@ export function SecretAdminModal() {
               <span className="font-pixel text-base">Admin Portal</span>
             </div>
             <p className="text-xs text-[#9AA6B2]">
-              Restricted staff command gate. All sign-ins are recorded in the staff audit log.
+              Restricted staff command gate. Enter your Admin ID and Password.
             </p>
           </div>
           <button
@@ -92,13 +66,12 @@ export function SecretAdminModal() {
           </button>
         </div>
 
-        {adminProfile && firebaseUser && (
+        {isAdminSessionActive && adminProfile && (
           <div className="p-3 bg-[#38B000]/10 border border-[#38B000]/40 flex items-center justify-between gap-3">
             <div className="text-xs">
               <p className="font-semibold text-[#ECEFF1]">
-                Recognized Staff: {adminProfile.username} ({adminProfile.role})
+                Active Staff: {adminProfile.username} ({adminProfile.role})
               </p>
-              <p className="text-[#9AA6B2]">Active Firebase session detected.</p>
             </div>
             <button
               type="button"
@@ -147,21 +120,9 @@ export function SecretAdminModal() {
           </div>
 
           {statusMessage && (
-            <div className="p-3 text-xs bg-[#FFB703]/10 border border-[#FFB703]/40 text-[#FFE082] leading-relaxed">
+            <div className="p-3 text-xs bg-[#DC2626]/15 border border-[#DC2626]/50 text-[#FCA5A5] leading-relaxed">
               {statusMessage}
             </div>
-          )}
-
-          {(needsGoogle || !firebaseUser) && (
-            <button
-              type="button"
-              disabled={submitting}
-              onClick={() => void handleGoogleConnect()}
-              className="voxel-btn-slate w-full py-2.5 px-4 text-xs font-semibold inline-flex items-center justify-center gap-2 cursor-pointer"
-            >
-              <KeyRound className="w-4 h-4 text-[#FFB703]" />
-              {firebaseUser ? 'Switch / Re-verify Google Session' : 'Step 1: Connect Firebase Google Session'}
-            </button>
           )}
 
           <button

@@ -3,6 +3,13 @@ import { useApp } from '../context/AppContext';
 
 function formatTimestamp(ts: unknown): string {
   if (!ts) return 'Recent';
+  if (typeof ts === 'number') {
+    return new Date(ts).toLocaleDateString('en-US', {
+      month: 'short',
+      day: 'numeric',
+      year: 'numeric',
+    });
+  }
   if (typeof ts === 'object' && ts !== null && 'toDate' in ts && typeof (ts as { toDate: () => Date }).toDate === 'function') {
     return (ts as { toDate: () => Date }).toDate().toLocaleDateString('en-US', {
       month: 'short',
@@ -14,8 +21,27 @@ function formatTimestamp(ts: unknown): string {
 }
 
 export function HomePage() {
-  const { setPage, serverConfigPublic, newsList, playerProfile, firebaseUser } = useApp();
+  const {
+    setPage,
+    serverConfigPublic,
+    newsList,
+    playerProfile,
+    firebaseUser,
+    adminProfile,
+    isAdminSessionActive,
+    setAdminPortalUnlocked,
+    setShowAdminLoginModal,
+  } = useApp();
   const latestNews = newsList.slice(0, 3);
+
+  const openAdminEntry = () => {
+    setAdminPortalUnlocked(true);
+    if (isAdminSessionActive && adminProfile) {
+      setPage('admin-portal');
+    } else {
+      setShowAdminLoginModal(true);
+    }
+  };
 
   return (
     <div className="space-y-20 pb-8">
@@ -36,7 +62,15 @@ export function HomePage() {
           <div className="relative z-10 max-w-6xl mx-auto w-full px-4 sm:px-6 py-12 sm:py-16 grid grid-cols-1 lg:grid-cols-12 gap-8 items-end">
             <div className="lg:col-span-8 space-y-5">
               <p className="text-xs font-mono tracking-wider text-[#FFB703]">
-                SEASON IV · SURVIVAL REALM · WHITELISTED ACCESS
+                SEASON IV · SURVIVAL{' '}
+                <button
+                  type="button"
+                  onClick={openAdminEntry}
+                  className="font-mono tracking-wider text-[#FFB703] hover:text-white transition-colors cursor-pointer focus-visible:outline-none focus-visible:underline"
+                >
+                  REALM
+                </button>{' '}
+                · WHITELISTED ACCESS
               </p>
               <h1 className="font-pixel text-3xl sm:text-5xl lg:text-[54px] leading-[1.12] text-white text-balance">
                 The Lost Soles

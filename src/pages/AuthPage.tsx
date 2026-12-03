@@ -1,15 +1,15 @@
 import React, { useState } from 'react';
 import { doc, serverTimestamp, setDoc } from 'firebase/firestore';
-import { CheckCircle2, KeyRound, ShieldAlert, UserPlus } from 'lucide-react';
+import { CheckCircle2, ShieldAlert, UserPlus } from 'lucide-react';
 import { useApp } from '../context/AppContext';
 import { ALL_COUNTRIES } from '../lib/countries';
-import { OperationType, db, handleFirestoreError } from '../lib/firebase';
+import { db } from '../lib/firebase';
 
 export function AuthPage() {
   const {
+    authToken,
     firebaseUser,
     playerProfile,
-    signInWithGoogle,
     signInPlayerWithEmail,
     setPage,
   } = useApp();
@@ -34,7 +34,7 @@ export function AuthPage() {
   const [loginMessage, setLoginMessage] = useState('');
   const [loginBusy, setLoginBusy] = useState(false);
 
-  if (firebaseUser && playerProfile) {
+  if ((authToken || firebaseUser) && playerProfile) {
     return (
       <div className="max-w-lg mx-auto px-4 py-16">
         <div className="voxel-panel p-8 space-y-4 text-center">
@@ -87,34 +87,43 @@ export function AuthPage() {
 
     setRegBusy(true);
     try {
-      const hashRes = await fetch('/api/auth/hash-password', {
+      const regRes = await fetch('/api/auth/register', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ password }),
-      });
-      const hashJson = (await hashRes.json()) as { passwordHash?: string; error?: string };
-      if (!hashRes.ok || !hashJson.passwordHash) {
-        throw new Error(hashJson.error || 'Could not hash password safely.');
-      }
-
-      const pendingId = `pending_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
-      try {
-        await setDoc(doc(db, 'pending_users', pendingId), {
+        body: JSON.stringify({
           ocName: cleanOc,
           ign: cleanIgn,
           email: cleanEmail,
-          emailLower: cleanEmail.toLowerCase(),
           age: numericAge,
           gender,
           country,
-          passwordHash: hashJson.passwordHash,
-          status: 'pending',
-          createdAt: serverTimestamp(),
-          updatedAt: serverTimestamp(),
-        });
-      } catch (fsErr) {
-        handleFirestoreError(fsErr, OperationType.CREATE, `pending_users/${pendingId}`);
+          password,
+        }),
+      });
+      const regJson = (await regRes.json()) as {
+        ok?: boolean;
+        id?: string;
+        passwordHash?: string;
+        error?: string;
+      };
+      if (!regRes.ok || !regJson.ok || !regJson.id || !regJson.passwordHash) {
+        throw new Error(regJson.error || 'Registration failed.');
       }
+
+      // Also mirror to Firestore pending_users
+      setDoc(doc(db, 'pending_users', regJson.id), {
+        ocName: cleanOc,
+        ign: cleanIgn,
+        email: cleanEmail,
+        emailLower: cleanEmail.toLowerCase(),
+        age: numericAge,
+        gender,
+        country,
+        passwordHash: regJson.passwordHash,
+        status: 'pending',
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      }).catch(() => {});
 
       setRegSuccess(true);
       setOcName('');
@@ -135,25 +144,13 @@ export function AuthPage() {
     setLoginMessage('');
     try {
       const result = await signInPlayerWithEmail(loginEmail, loginPassword);
-      setLoginMessage(result.message);
       if (result.ok) {
         setPage('profile');
+      } else {
+        setLoginMessage(result.message);
       }
     } catch (err) {
       setLoginMessage(err instanceof Error ? err.message : 'Login error.');
-    } finally {
-      setLoginBusy(false);
-    }
-  };
-
-  const handleGoogleSignIn = async () => {
-    setLoginBusy(true);
-    setLoginMessage('');
-    try {
-      await signInWithGoogle();
-      setPage('profile');
-    } catch (err) {
-      setLoginMessage(err instanceof Error ? err.message : 'Google Sign-In failed.');
     } finally {
       setLoginBusy(false);
     }
@@ -165,7 +162,7 @@ export function AuthPage() {
         <p className="text-xs font-mono text-[#38B000]">WHITELIST PORTAL</p>
         <h1 className="font-pixel text-2xl sm:text-3xl text-white">Join The Lost Soles</h1>
         <p className="text-sm text-[#9AA6B2] max-w-xl mx-auto">
-          Submit your player application for admin review or sign in to access your private Server Code.
+          Submit your player application for admin review or sign in with your email and password.
         </p>
       </div>
 
@@ -348,7 +345,7 @@ export function AuthPage() {
           <div className="space-y-1 border-b border-[#262B31] pb-3">
             <h2 className="font-pixel text-lg text-white">Approved Player Sign In</h2>
             <p className="text-xs text-[#9AA6B2]">
-              Only players approved by an Admin can access their private Server Code and Community uploads.
+              Sign in with your registered email and password to view your private Server Code and Community portal.
             </p>
           </div>
 
@@ -380,7 +377,7 @@ export function AuthPage() {
             </div>
 
             {loginMessage && (
-              <div className="p-3 text-xs bg-[#FFB703]/10 border border-[#FFB703]/40 text-[#FFE082] flex items-start gap-2">
+              <div className="p-3 text-xs bg-[#DC2626]/15 border border-[#DC2626]/50 text-[#FCA5A5] flex items-start gap-2">
                 <ShieldAlert className="w-4 h-4 shrink-0 mt-0.5" />
                 <span>{loginMessage}</span>
               </div>
@@ -394,21 +391,6 @@ export function AuthPage() {
               {loginBusy ? 'Signing In...' : 'Sign In'}
             </button>
           </form>
-
-          <div className="border-t border-[#262B31] pt-4 space-y-3">
-            <p className="text-xs text-[#8A97A3] text-center">
-              Verify your approved account directly with Google Sign-In
-            </p>
-            <button
-              type="button"
-              disabled={loginBusy}
-              onClick={() => void handleGoogleSignIn()}
-              className="voxel-btn-slate w-full py-2.5 px-4 text-xs font-semibold inline-flex items-center justify-center gap-2 cursor-pointer"
-            >
-              <KeyRound className="w-4 h-4 text-[#38B000]" />
-              Continue with Google
-            </button>
-          </div>
         </div>
       )}
     </div>
