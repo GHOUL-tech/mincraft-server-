@@ -405,17 +405,19 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     };
   }, []);
 
-  // Global keyboard shortcut listener: Ctrl + Shift + M
+  // Global keyboard shortcut listener: Ctrl + Shift + M (plus Cmd/Alt + Shift + M if browser intercepts Ctrl+Shift+M)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.ctrlKey && e.shiftKey && e.key.toLowerCase() === 'm') {
+      const isM = e.code === 'KeyM' || e.key.toLowerCase() === 'm';
+      if (isM && e.shiftKey && (e.ctrlKey || e.metaKey || e.altKey)) {
         e.preventDefault();
+        e.stopPropagation();
         setAdminPortalUnlocked(true);
         setShowAdminLoginModal(true);
       }
     };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
+    document.addEventListener('keydown', onKeyDown, true);
+    return () => document.removeEventListener('keydown', onKeyDown, true);
   }, []);
 
   const signInWithGoogle = useCallback(async () => {

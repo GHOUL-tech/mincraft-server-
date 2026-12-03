@@ -1,3 +1,4 @@
+import { useRef } from 'react';
 import { LogOut, Shield, User } from 'lucide-react';
 import { useApp } from '../context/AppContext';
 import { AppPage } from '../types';
@@ -11,9 +12,29 @@ export function Navbar() {
     adminProfile,
     isAdminSessionActive,
     adminPortalUnlocked,
+    setAdminPortalUnlocked,
     setShowAdminLoginModal,
     logoutAll,
   } = useApp();
+
+  const tapCountRef = useRef(0);
+  const lastTapRef = useRef(0);
+
+  const handleBrandClick = () => {
+    setPage('home');
+    const now = Date.now();
+    if (now - lastTapRef.current < 1500) {
+      tapCountRef.current += 1;
+    } else {
+      tapCountRef.current = 1;
+    }
+    lastTapRef.current = now;
+    if (tapCountRef.current >= 5) {
+      tapCountRef.current = 0;
+      setAdminPortalUnlocked(true);
+      setShowAdminLoginModal(true);
+    }
+  };
 
   const navItems: { id: AppPage; label: string }[] = [
     { id: 'home', label: 'Home' },
@@ -29,7 +50,7 @@ export function Navbar() {
         {/* Zone 1: Brand wordmark */}
         <button
           type="button"
-          onClick={() => setPage('home')}
+          onClick={handleBrandClick}
           className="flex items-center gap-3 text-left whitespace-nowrap shrink-0 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#38B000]"
         >
           <span
