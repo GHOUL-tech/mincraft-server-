@@ -1,11 +1,8 @@
-import express, { NextFunction, Request, Response } from 'express';
+import express from 'express';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import dotenv from 'dotenv';
-
-dotenv.config();
 
 const IS_SERVERLESS = Boolean(
   process.env.VERCEL || process.env.AWS_LAMBDA_FUNCTION_NAME || process.env.NETLIFY
@@ -28,84 +25,17 @@ const DEFAULT_SUPER_ADMIN_ID = (process.env.SUPER_ADMIN_ID || 'Rahin').trim();
 const DEFAULT_SUPER_ADMIN_SCRYPT_HASH =
   'scrypt$7f8e9a1b2c3d4e5f6a7b8c9d0e1f2a3b$6f003c74d3214764581bff1567776a3e1af36657a0b62f26f867c73bb90a3170f41859051d8bee7b7879d6897ed0c7b63ff52ffcb256b046c6b25cf47cdccd5e';
 
-export type AdminRole =
-  | 'Super Admin'
-  | 'Guild Master Admin Supervisor'
-  | 'Guild Master Admin'
-  | 'HR Supervisor Admin'
-  | 'HR Admin'
-  | 'HR Admin Supervisor'
-  | 'Reception Admin';
+const VALID_ROLES = [
+  'Super Admin',
+  'Guild Master Admin Supervisor',
+  'Guild Master Admin',
+  'HR Supervisor Admin',
+  'HR Admin',
+  'HR Admin Supervisor',
+  'Reception Admin',
+];
 
-interface TokenPayload {
-  sub: string;
-  kind: 'player' | 'admin';
-  role?: AdminRole;
-  adminId?: string;
-  username?: string;
-  email?: string;
-  exp: number;
-}
-
-interface StoredImage {
-  mime: string;
-  base64: string;
-}
-
-interface RealmState {
-  serverConfigPublic: {
-    serverOnline: boolean;
-    onlinePlayers: number;
-    maxPlayers: number;
-    recruitmentOpen: boolean;
-    motd: string;
-    updatedBy: string;
-    updatedAt: number;
-  };
-  serverConfigPrivate: {
-    serverIp: string;
-    serverPort: string;
-    serverVersion: string;
-    updatedAt: number;
-  };
-  pendingUsers: Array<Record<string, unknown> & { id: string; emailLower: string; status: string }>;
-  users: Array<Record<string, unknown> & { id: string; emailLower: string; status: string }>;
-  admins: Array<{
-    id: string;
-    adminId: string;
-    username: string;
-    email: string;
-    emailLower: string;
-    authUid: string;
-    role: AdminRole;
-    slotIndex: number;
-    passwordHash: string;
-    active: boolean;
-    createdBy: string;
-    createdAt: number;
-    updatedAt: number;
-  }>;
-  news: Array<Record<string, unknown> & { id: string }>;
-  communityPosts: Array<
-    Record<string, unknown> & {
-      id: string;
-      likesCount: number;
-      commentsCount: number;
-      likesBy?: string[];
-    }
-  >;
-  postComments: Record<string, Array<Record<string, unknown>>>;
-  reports: Array<Record<string, unknown> & { id: string; status: string }>;
-  adminApplications: Array<Record<string, unknown> & { id: string; status: string }>;
-  banRequests: Array<Record<string, unknown> & { id: string; status: string }>;
-  promotionRequests: Array<Record<string, unknown> & { id: string; status: string }>;
-  supportThreads: Array<Record<string, unknown> & { id: string; playerUid: string }>;
-  supportMessages: Record<string, Array<Record<string, unknown>>>;
-  auditLogs: Array<Record<string, unknown> & { id: string }>;
-  uploadedImages?: Record<string, StoredImage>;
-}
-
-function createInitialState(): RealmState {
+function createInitialState() {
   const now = Date.now();
   return {
     serverConfigPublic: {
@@ -217,17 +147,17 @@ function ensureDirs() {
   }
 }
 
-function mergeParsedState(parsed: Partial<RealmState>): RealmState {
+function mergeParsedState(parsed) {
   const initial = createInitialState();
   return {
     ...initial,
     ...parsed,
-    admins: parsed.admins && parsed.admins.length > 0 ? parsed.admins : initial.admins,
-    uploadedImages: parsed.uploadedImages || {},
+    admins: Array.isArray(parsed?.admins) && parsed.admins.length > 0 ? parsed.admins : initial.admins,
+    uploadedImages: parsed?.uploadedImages || {},
   };
 }
 
-function loadStateFromDisk(): RealmState {
+function loadStateFromDisk() {
   ensureDirs();
   try {
     if (!fs.existsSync(STATE_FILE)) {
@@ -236,15 +166,15 @@ function loadStateFromDisk(): RealmState {
       return initial;
     }
     const raw = fs.readFileSync(STATE_FILE, 'utf8');
-    return mergeParsedState(JSON.parse(raw) as Partial<RealmState>);
+    return mergeParsedState(JSON.parse(raw));
   } catch {
     return createInitialState();
   }
 }
 
-let state: RealmState = loadStateFromDisk();
+let state = loadStateFromDisk();
 let kvHydrated = false;
-let kvHydratePromise: Promise<void> | null = null;
+let kvHydratePromise = null;
 
 async function hydrateFromKvIfConfigured() {
   if (!KV_URL || !KV_TOKEN || kvHydrated) return;
@@ -255,13 +185,13 @@ async function hydrateFromKvIfConfigured() {
           headers: { Authorization: `Bearer ${KV_TOKEN}` },
         });
         if (res.ok) {
-          const data = (await res.json()) as { result?: string | null };
-          if (typeof data.result === 'string' && data.result.length > 2) {
-            state = mergeParsedState(JSON.parse(data.result) as Partial<RealmState>);
+          const data = await res.json();
+          if (typeof data?.result === 'string' && data.result.length > 2) {
+            state = mergeParsedState(JSON.parse(data.result));
           }
         }
       } catch {
-        // Non-blocking fallback to disk/memory
+        // Non-blocking fallback
       } finally {
         kvHydrated = true;
       }
@@ -292,14 +222,14 @@ function saveState() {
   }
 }
 
-function hashPassword(password: string): string {
+function hashPassword(password) {
   const salt = crypto.randomBytes(16).toString('hex');
   const derived = crypto.scryptSync(password, salt, 64).toString('hex');
   return `scrypt$${salt}$${derived}`;
 }
 
-function verifyScryptHash(password: string, storedHash: string): boolean {
-  const parts = storedHash.split('$');
+function verifyScryptHash(password, storedHash) {
+  const parts = String(storedHash || '').split('$');
   if (parts.length !== 3 || parts[0] !== 'scrypt') return false;
   const [, salt, expectedHex] = parts;
   if (!salt || !expectedHex) return false;
@@ -309,40 +239,36 @@ function verifyScryptHash(password: string, storedHash: string): boolean {
   return crypto.timingSafeEqual(derived, expectedBuf);
 }
 
-function safeStringEqual(a: string, b: string): boolean {
-  const bufA = Buffer.from(a, 'utf8');
-  const bufB = Buffer.from(b, 'utf8');
+function safeStringEqual(a, b) {
+  const bufA = Buffer.from(String(a), 'utf8');
+  const bufB = Buffer.from(String(b), 'utf8');
   if (bufA.length !== bufB.length) return false;
   return crypto.timingSafeEqual(bufA, bufB);
 }
 
-function signToken(payload: Omit<TokenPayload, 'exp'>): string {
-  const full: TokenPayload = { ...payload, exp: Date.now() + 1000 * 60 * 60 * 24 };
+function signToken(payload) {
+  const full = { ...payload, exp: Date.now() + 1000 * 60 * 60 * 24 };
   const body = Buffer.from(JSON.stringify(full)).toString('base64url');
   const sig = crypto.createHmac('sha256', SESSION_SECRET).update(body).digest('base64url');
   return `${body}.${sig}`;
 }
 
-function verifyToken(token: string): TokenPayload | null {
-  const parts = token.split('.');
+function verifyToken(token) {
+  const parts = String(token || '').split('.');
   if (parts.length !== 2) return null;
   const [body, sig] = parts;
   const expectedSig = crypto.createHmac('sha256', SESSION_SECRET).update(body).digest('base64url');
   if (!safeStringEqual(sig, expectedSig)) return null;
   try {
-    const parsed = JSON.parse(Buffer.from(body, 'base64url').toString('utf8')) as TokenPayload;
-    if (!parsed.exp || parsed.exp < Date.now()) return null;
+    const parsed = JSON.parse(Buffer.from(body, 'base64url').toString('utf8'));
+    if (!parsed?.exp || parsed.exp < Date.now()) return null;
     return parsed;
   } catch {
     return null;
   }
 }
 
-interface AuthedRequest extends Request {
-  session?: TokenPayload;
-}
-
-function requireAuth(req: AuthedRequest, res: Response, next: NextFunction) {
+function requireAuth(req, res, next) {
   const authHeader = req.headers.authorization || '';
   const token = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
   const session = token ? verifyToken(token) : null;
@@ -354,7 +280,7 @@ function requireAuth(req: AuthedRequest, res: Response, next: NextFunction) {
   next();
 }
 
-function requireAdmin(req: AuthedRequest, res: Response, next: NextFunction) {
+function requireAdmin(req, res, next) {
   requireAuth(req, res, () => {
     if (req.session?.kind !== 'admin' || !req.session.role) {
       res.status(403).json({ error: 'Staff authorization required.' });
@@ -370,13 +296,13 @@ function requireAdmin(req: AuthedRequest, res: Response, next: NextFunction) {
   });
 }
 
-function sanitizeUserForClient(u: Record<string, unknown>) {
+function sanitizeUserForClient(u) {
   const copy = { ...u };
   delete copy.passwordHash;
   return copy;
 }
 
-function sanitizeAdminForClient(a: RealmState['admins'][number]) {
+function sanitizeAdminForClient(a) {
   return {
     id: a.id,
     adminId: a.adminId,
@@ -394,21 +320,14 @@ function sanitizeAdminForClient(a: RealmState['admins'][number]) {
   };
 }
 
-function generateServerCode(): string {
+function generateServerCode() {
   const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
-  const pick = (len: number) =>
+  const pick = (len) =>
     Array.from({ length: len }, () => chars[crypto.randomInt(chars.length)]).join('');
   return `TLS-${pick(4)}-${pick(4)}`;
 }
 
-function pushAuditLog(
-  actorName: string,
-  actorRole: string,
-  actorUid: string,
-  action: string,
-  target: string,
-  details: string
-) {
+function pushAuditLog(actorName, actorRole, actorUid, action, target, details) {
   state.auditLogs.unshift({
     id: `log_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`,
     actorUid,
@@ -424,15 +343,32 @@ function pushAuditLog(
 
 export function createApiApp() {
   const app = express();
-  app.use(express.json({ limit: '8mb' }));
+  const jsonParser = express.json({ limit: '8mb' });
+  app.use((req, res, next) => {
+    let existingBody;
+    try {
+      existingBody = req.body;
+    } catch (err) {
+      res.status(400).json({ error: err?.message || 'Invalid request body.' });
+      return;
+    }
+    if (existingBody !== undefined) {
+      next();
+      return;
+    }
+    jsonParser(req, res, next);
+  });
 
   app.use(async (_req, _res, next) => {
-    await hydrateFromKvIfConfigured();
+    try {
+      await hydrateFromKvIfConfigured();
+    } catch {
+      // ignore hydration errors
+    }
     next();
   });
 
-  // Serve uploaded images from disk or serverless state fallback
-  app.get('/uploads/:filename', (req, res, next) => {
+  app.get('/uploads/:filename', (req, res) => {
     const filename = path.basename(String(req.params.filename || ''));
     if (!/^[a-zA-Z0-9._-]+$/.test(filename)) {
       res.status(400).end();
@@ -450,15 +386,13 @@ export function createApiApp() {
       res.send(Buffer.from(cached.base64, 'base64'));
       return;
     }
-    next();
+    res.status(404).end();
   });
-  app.use('/uploads', express.static(UPLOADS_DIR));
 
   app.get('/api/health', (_req, res) => {
     res.json({ ok: true, service: 'the-lost-soles', serverless: IS_SERVERLESS });
   });
 
-  // Public bootstrap data
   app.get('/api/public/bootstrap', (_req, res) => {
     res.json({
       serverConfigPublic: state.serverConfigPublic,
@@ -471,7 +405,6 @@ export function createApiApp() {
     });
   });
 
-  // Hash & verify helpers
   app.post('/api/auth/hash-password', (req, res) => {
     const password = typeof req.body?.password === 'string' ? req.body.password : '';
     if (password.length < 6 || password.length > 128) {
@@ -491,7 +424,6 @@ export function createApiApp() {
     res.json({ valid: verifyScryptHash(password, passwordHash) });
   });
 
-  // Player registration (saves to pending_users)
   app.post('/api/auth/register', (req, res) => {
     const ocName = String(req.body?.ocName || '').trim();
     const ign = String(req.body?.ign || '').trim();
@@ -555,7 +487,6 @@ export function createApiApp() {
     res.json({ ok: true, id: pendingId, passwordHash });
   });
 
-  // Direct Player Email + Password Login
   app.post('/api/auth/login-player', (req, res) => {
     const emailLower = String(req.body?.email || '').trim().toLowerCase();
     const password = String(req.body?.password || '');
@@ -607,7 +538,6 @@ export function createApiApp() {
     });
   });
 
-  // Direct Admin ID + Password Login
   app.post('/api/auth/verify-admin', (req, res) => {
     const adminIdRaw = typeof req.body?.adminId === 'string' ? req.body.adminId.trim() : '';
     const adminIdLower = adminIdRaw.toLowerCase();
@@ -661,8 +591,7 @@ export function createApiApp() {
     });
   });
 
-  // Player Profile & Support & Admin Application
-  app.get('/api/player/profile', requireAuth, (req: AuthedRequest, res) => {
+  app.get('/api/player/profile', requireAuth, (req, res) => {
     const user = state.users.find((u) => u.id === req.session?.sub);
     if (!user) {
       res.status(404).json({ error: 'Player profile not found.' });
@@ -674,7 +603,7 @@ export function createApiApp() {
     });
   });
 
-  app.post('/api/player/admin-application', requireAuth, (req: AuthedRequest, res) => {
+  app.post('/api/player/admin-application', requireAuth, (req, res) => {
     if (!state.serverConfigPublic.recruitmentOpen) {
       res.status(403).json({ error: 'Staff recruitment is currently closed.' });
       return;
@@ -732,14 +661,14 @@ export function createApiApp() {
     res.json({ ok: true, id: appId });
   });
 
-  app.get('/api/support/my-thread', requireAuth, (req: AuthedRequest, res) => {
-    const uid = req.session!.sub;
+  app.get('/api/support/my-thread', requireAuth, (req, res) => {
+    const uid = req.session.sub;
     const messages = state.supportMessages[uid] || [];
     res.json({ messages });
   });
 
-  app.post('/api/support/my-thread/messages', requireAuth, (req: AuthedRequest, res) => {
-    const uid = req.session!.sub;
+  app.post('/api/support/my-thread/messages', requireAuth, (req, res) => {
+    const uid = req.session.sub;
     const text = String(req.body?.text || '').trim();
     if (!text) {
       res.status(400).json({ error: 'Message cannot be empty.' });
@@ -781,8 +710,7 @@ export function createApiApp() {
     res.json({ ok: true, message: msg });
   });
 
-  // Community Image Upload & Interactions
-  app.post('/api/community/upload', requireAuth, (req: AuthedRequest, res) => {
+  app.post('/api/community/upload', requireAuth, (req, res) => {
     const dataUrl = String(req.body?.dataUrl || '');
     const match = /^data:image\/(png|jpeg|jpg|webp);base64,([A-Za-z0-9+/=]+)$/.exec(dataUrl);
     if (!match) {
@@ -816,8 +744,8 @@ export function createApiApp() {
     res.json({ imageUrl: `/uploads/${filename}`, storagePath: `local:${filename}` });
   });
 
-  app.post('/api/community/posts', requireAuth, (req: AuthedRequest, res) => {
-    const session = req.session!;
+  app.post('/api/community/posts', requireAuth, (req, res) => {
+    const session = req.session;
     const isAdmin = session.kind === 'admin';
     const user = !isAdmin ? state.users.find((u) => u.id === session.sub && u.status === 'active') : null;
     if (!isAdmin && !user) {
@@ -857,13 +785,13 @@ export function createApiApp() {
     res.json({ ok: true, post: copy });
   });
 
-  app.post('/api/community/posts/:postId/like', requireAuth, (req: AuthedRequest, res) => {
+  app.post('/api/community/posts/:postId/like', requireAuth, (req, res) => {
     const post = state.communityPosts.find((p) => p.id === req.params.postId);
     if (!post) {
       res.status(404).json({ error: 'Post not found.' });
       return;
     }
-    const uid = req.session!.sub;
+    const uid = req.session.sub;
     const likesBy = post.likesBy || [];
     const idx = likesBy.indexOf(uid);
     let liked = false;
@@ -885,7 +813,7 @@ export function createApiApp() {
     res.json({ comments: state.postComments[req.params.postId] || [] });
   });
 
-  app.post('/api/community/posts/:postId/comments', requireAuth, (req: AuthedRequest, res) => {
+  app.post('/api/community/posts/:postId/comments', requireAuth, (req, res) => {
     const post = state.communityPosts.find((p) => p.id === req.params.postId);
     if (!post) {
       res.status(404).json({ error: 'Post not found.' });
@@ -896,7 +824,7 @@ export function createApiApp() {
       res.status(400).json({ error: 'Comment text is required.' });
       return;
     }
-    const session = req.session!;
+    const session = req.session;
     const isAdmin = session.kind === 'admin';
     const user = !isAdmin ? state.users.find((u) => u.id === session.sub && u.status === 'active') : null;
     if (!isAdmin && !user) {
@@ -919,7 +847,7 @@ export function createApiApp() {
     res.json({ ok: true, comment, commentsCount: post.commentsCount });
   });
 
-  app.post('/api/community/reports', requireAuth, (req: AuthedRequest, res) => {
+  app.post('/api/community/reports', requireAuth, (req, res) => {
     const post = state.communityPosts.find((p) => p.id === req.body?.postId);
     if (!post) {
       res.status(404).json({ error: 'Post not found.' });
@@ -939,8 +867,8 @@ export function createApiApp() {
       postAuthorName: String(post.authorName),
       postImageUrl: String(post.imageUrl || ''),
       postStoragePath: String(post.storagePath || ''),
-      reporterUid: req.session!.sub,
-      reporterName: req.session!.username || 'Member',
+      reporterUid: req.session.sub,
+      reporterName: req.session.username || 'Member',
       reason: reason.slice(0, 500),
       status: 'open',
       resolvedBy: '',
@@ -951,9 +879,8 @@ export function createApiApp() {
     res.json({ ok: true, id: repId });
   });
 
-  // Admin Dashboard & RBAC Endpoints
-  app.get('/api/admin/dashboard', requireAdmin, (req: AuthedRequest, res) => {
-    const role = req.session!.role!;
+  app.get('/api/admin/dashboard', requireAdmin, (req, res) => {
+    const role = req.session.role;
     const isReception = role === 'Reception Admin';
     res.json({
       pendingUsers: isReception ? [] : state.pendingUsers.map(sanitizeUserForClient),
@@ -980,8 +907,8 @@ export function createApiApp() {
     });
   });
 
-  app.post('/api/admin/approve-user', requireAdmin, (req: AuthedRequest, res) => {
-    const role = req.session!.role!;
+  app.post('/api/admin/approve-user', requireAdmin, (req, res) => {
+    const role = req.session.role;
     if (role === 'Reception Admin' || role === 'HR Admin Supervisor') {
       res.status(403).json({ error: 'Insufficient permissions to approve players.' });
       return;
@@ -1011,18 +938,18 @@ export function createApiApp() {
       serverIp: state.serverConfigPrivate.serverIp,
       status: 'active',
       banReason: '',
-      approvedBy: req.session!.username || 'Admin',
+      approvedBy: req.session.username || 'Admin',
       createdAt: now,
       updatedAt: now,
     };
     state.users.unshift(newUser);
     pending.status = 'approved';
-    pending.reviewedBy = req.session!.username || 'Admin';
+    pending.reviewedBy = req.session.username || 'Admin';
     pending.updatedAt = now;
     pushAuditLog(
-      req.session!.username || 'Admin',
+      req.session.username || 'Admin',
       role,
-      req.session!.sub,
+      req.session.sub,
       'PLAYER_APPROVED',
       `${pending.ocName} (${pending.ign})`,
       `Approved registration and assigned Server Code ${serverCode}`
@@ -1031,8 +958,8 @@ export function createApiApp() {
     res.json({ ok: true, user: sanitizeUserForClient(newUser), serverCode });
   });
 
-  app.post('/api/admin/reject-user', requireAdmin, (req: AuthedRequest, res) => {
-    const role = req.session!.role!;
+  app.post('/api/admin/reject-user', requireAdmin, (req, res) => {
+    const role = req.session.role;
     if (role === 'Reception Admin' || role === 'HR Admin Supervisor') {
       res.status(403).json({ error: 'Insufficient permissions.' });
       return;
@@ -1045,12 +972,12 @@ export function createApiApp() {
       return;
     }
     pending.status = 'rejected';
-    pending.reviewedBy = req.session!.username || 'Admin';
+    pending.reviewedBy = req.session.username || 'Admin';
     pending.updatedAt = Date.now();
     pushAuditLog(
-      req.session!.username || 'Admin',
+      req.session.username || 'Admin',
       role,
-      req.session!.sub,
+      req.session.sub,
       'PLAYER_REJECTED',
       `${pending.ocName} (${pending.ign})`,
       'Application declined.'
@@ -1059,8 +986,8 @@ export function createApiApp() {
     res.json({ ok: true });
   });
 
-  app.post('/api/admin/ban-user', requireAdmin, (req: AuthedRequest, res) => {
-    const role = req.session!.role!;
+  app.post('/api/admin/ban-user', requireAdmin, (req, res) => {
+    const role = req.session.role;
     const target = state.users.find((u) => u.id === req.body?.targetUserId);
     const reason = String(req.body?.reason || '').trim();
     if (!target) {
@@ -1077,12 +1004,12 @@ export function createApiApp() {
     if (canDirect) {
       target.status = 'banned';
       target.banReason = reason;
-      target.bannedBy = req.session!.username;
+      target.bannedBy = req.session.username;
       target.updatedAt = Date.now();
       pushAuditLog(
-        req.session!.username || 'Admin',
+        req.session.username || 'Admin',
         role,
-        req.session!.sub,
+        req.session.sub,
         'PLAYER_BANNED',
         String(target.ign),
         `Direct ban: ${reason}`
@@ -1101,8 +1028,8 @@ export function createApiApp() {
         targetIgn: String(target.ign),
         targetOcName: String(target.ocName),
         reason,
-        requestedByUid: req.session!.sub,
-        requestedByName: req.session!.username || 'HR Admin',
+        requestedByUid: req.session.sub,
+        requestedByName: req.session.username || 'HR Admin',
         requestedByRole: role,
         status: 'pending',
         reviewedBy: '',
@@ -1110,9 +1037,9 @@ export function createApiApp() {
         updatedAt: now,
       });
       pushAuditLog(
-        req.session!.username || 'Admin',
+        req.session.username || 'Admin',
         role,
-        req.session!.sub,
+        req.session.sub,
         'BAN_REQUEST_SUBMITTED',
         String(target.ign),
         `Submitted ban request: ${reason}`
@@ -1125,8 +1052,8 @@ export function createApiApp() {
     res.status(403).json({ error: 'Your role cannot ban players.' });
   });
 
-  app.post('/api/admin/resolve-ban', requireAdmin, (req: AuthedRequest, res) => {
-    const role = req.session!.role!;
+  app.post('/api/admin/resolve-ban', requireAdmin, (req, res) => {
+    const role = req.session.role;
     if (role !== 'Super Admin' && role !== 'HR Supervisor Admin') {
       res.status(403).json({ error: 'Only HR Supervisor Admin or Super Admin can resolve ban requests.' });
       return;
@@ -1138,7 +1065,7 @@ export function createApiApp() {
     }
     const approve = Boolean(req.body?.approve);
     banReq.status = approve ? 'approved' : 'rejected';
-    banReq.reviewedBy = req.session!.username || 'Supervisor';
+    banReq.reviewedBy = req.session.username || 'Supervisor';
     banReq.updatedAt = Date.now();
 
     if (approve) {
@@ -1146,14 +1073,14 @@ export function createApiApp() {
       if (target) {
         target.status = 'banned';
         target.banReason = banReq.reason;
-        target.bannedBy = `${banReq.requestedByName} (Approved by ${req.session!.username})`;
+        target.bannedBy = `${banReq.requestedByName} (Approved by ${req.session.username})`;
         target.updatedAt = Date.now();
       }
     }
     pushAuditLog(
-      req.session!.username || 'Admin',
+      req.session.username || 'Admin',
       role,
-      req.session!.sub,
+      req.session.sub,
       approve ? 'BAN_REQUEST_APPROVED' : 'BAN_REQUEST_REJECTED',
       String(banReq.targetIgn),
       String(banReq.reason)
@@ -1162,8 +1089,8 @@ export function createApiApp() {
     res.json({ ok: true });
   });
 
-  app.post('/api/admin/reports/:reportId/resolve', requireAdmin, (req: AuthedRequest, res) => {
-    const role = req.session!.role!;
+  app.post('/api/admin/reports/:reportId/resolve', requireAdmin, (req, res) => {
+    const role = req.session.role;
     if (role !== 'Super Admin' && role !== 'Guild Master Admin Supervisor' && role !== 'Guild Master Admin') {
       res.status(403).json({ error: 'Insufficient permissions to resolve post reports.' });
       return;
@@ -1175,7 +1102,7 @@ export function createApiApp() {
     }
     const action = req.body?.action === 'delete' ? 'delete' : 'dismiss';
     rep.status = action === 'delete' ? 'deleted' : 'dismissed';
-    rep.resolvedBy = req.session!.username || 'Admin';
+    rep.resolvedBy = req.session.username || 'Admin';
     rep.updatedAt = Date.now();
 
     if (action === 'delete') {
@@ -1196,9 +1123,9 @@ export function createApiApp() {
       }
     }
     pushAuditLog(
-      req.session!.username || 'Admin',
+      req.session.username || 'Admin',
       role,
-      req.session!.sub,
+      req.session.sub,
       action === 'delete' ? 'REPORT_POST_DELETED' : 'REPORT_DISMISSED',
       String(rep.postTitle),
       String(rep.reason)
@@ -1207,8 +1134,8 @@ export function createApiApp() {
     res.json({ ok: true });
   });
 
-  app.delete('/api/admin/posts/:postId', requireAdmin, (req: AuthedRequest, res) => {
-    const role = req.session!.role!;
+  app.delete('/api/admin/posts/:postId', requireAdmin, (req, res) => {
+    const role = req.session.role;
     if (role !== 'Super Admin' && role !== 'Guild Master Admin Supervisor' && role !== 'Guild Master Admin') {
       res.status(403).json({ error: 'Insufficient permissions.' });
       return;
@@ -1228,9 +1155,9 @@ export function createApiApp() {
     }
     state.communityPosts.splice(idx, 1);
     pushAuditLog(
-      req.session!.username || 'Admin',
+      req.session.username || 'Admin',
       role,
-      req.session!.sub,
+      req.session.sub,
       'POST_MODERATED_DELETE',
       String(removed.title),
       `Removed post by ${removed.authorName}`
@@ -1239,8 +1166,8 @@ export function createApiApp() {
     res.json({ ok: true });
   });
 
-  app.post('/api/admin/news', requireAdmin, (req: AuthedRequest, res) => {
-    const role = req.session!.role!;
+  app.post('/api/admin/news', requireAdmin, (req, res) => {
+    const role = req.session.role;
     if (role !== 'Super Admin' && role !== 'Guild Master Admin Supervisor' && role !== 'Guild Master Admin') {
       res.status(403).json({ error: 'Insufficient permissions to publish announcements.' });
       return;
@@ -1256,7 +1183,7 @@ export function createApiApp() {
       imageUrl: String(req.body?.imageUrl || '').trim().slice(0, 500),
       authorName: 'Admin Team',
       authorRole: role,
-      authorUid: req.session!.sub,
+      authorUid: req.session.sub,
       flaggedForDeletion: false,
       flaggedBy: '',
       flagReason: '',
@@ -1264,13 +1191,13 @@ export function createApiApp() {
       updatedAt: now,
     };
     state.news.unshift(item);
-    pushAuditLog(req.session!.username || 'Admin', role, req.session!.sub, 'NEWS_PUBLISHED', item.title, item.category);
+    pushAuditLog(req.session.username || 'Admin', role, req.session.sub, 'NEWS_PUBLISHED', item.title, item.category);
     saveState();
     res.json({ ok: true, item });
   });
 
-  app.delete('/api/admin/news/:newsId', requireAdmin, (req: AuthedRequest, res) => {
-    const role = req.session!.role!;
+  app.delete('/api/admin/news/:newsId', requireAdmin, (req, res) => {
+    const role = req.session.role;
     if (role !== 'Super Admin' && role !== 'Guild Master Admin Supervisor') {
       res.status(403).json({ error: 'Guild Master Admin cannot directly delete announcements.' });
       return;
@@ -1282,13 +1209,13 @@ export function createApiApp() {
     }
     const removed = state.news[idx];
     state.news.splice(idx, 1);
-    pushAuditLog(req.session!.username || 'Admin', role, req.session!.sub, 'NEWS_DELETED', String(removed.title), 'Deleted announcement');
+    pushAuditLog(req.session.username || 'Admin', role, req.session.sub, 'NEWS_DELETED', String(removed.title), 'Deleted announcement');
     saveState();
     res.json({ ok: true });
   });
 
-  app.post('/api/admin/news/:newsId/flag', requireAdmin, (req: AuthedRequest, res) => {
-    const role = req.session!.role!;
+  app.post('/api/admin/news/:newsId/flag', requireAdmin, (req, res) => {
+    const role = req.session.role;
     if (role !== 'Guild Master Admin' && role !== 'Guild Master Admin Supervisor' && role !== 'Super Admin') {
       res.status(403).json({ error: 'Insufficient permissions.' });
       return;
@@ -1299,16 +1226,16 @@ export function createApiApp() {
       return;
     }
     item.flaggedForDeletion = true;
-    item.flaggedBy = req.session!.username || 'Admin';
+    item.flaggedBy = req.session.username || 'Admin';
     item.flagReason = String(req.body?.reason || '').trim().slice(0, 500);
     item.updatedAt = Date.now();
-    pushAuditLog(req.session!.username || 'Admin', role, req.session!.sub, 'NEWS_FLAGGED_FOR_DELETION', String(item.title), String(item.flagReason));
+    pushAuditLog(req.session.username || 'Admin', role, req.session.sub, 'NEWS_FLAGGED_FOR_DELETION', String(item.title), String(item.flagReason));
     saveState();
     res.json({ ok: true });
   });
 
-  app.post('/api/admin/recruitment/toggle', requireAdmin, (req: AuthedRequest, res) => {
-    const role = req.session!.role!;
+  app.post('/api/admin/recruitment/toggle', requireAdmin, (req, res) => {
+    const role = req.session.role;
     if (
       role !== 'Super Admin' &&
       role !== 'Guild Master Admin Supervisor' &&
@@ -1320,11 +1247,11 @@ export function createApiApp() {
     }
     state.serverConfigPublic.recruitmentOpen = !state.serverConfigPublic.recruitmentOpen;
     state.serverConfigPublic.updatedAt = Date.now();
-    state.serverConfigPublic.updatedBy = req.session!.username || 'Admin';
+    state.serverConfigPublic.updatedBy = req.session.username || 'Admin';
     pushAuditLog(
-      req.session!.username || 'Admin',
+      req.session.username || 'Admin',
       role,
-      req.session!.sub,
+      req.session.sub,
       'RECRUITMENT_TOGGLED',
       'server_config/public',
       `Set recruitmentOpen to ${state.serverConfigPublic.recruitmentOpen}`
@@ -1333,8 +1260,8 @@ export function createApiApp() {
     res.json({ ok: true, recruitmentOpen: state.serverConfigPublic.recruitmentOpen });
   });
 
-  app.post('/api/admin/applications/:appId/resolve', requireAdmin, (req: AuthedRequest, res) => {
-    const role = req.session!.role!;
+  app.post('/api/admin/applications/:appId/resolve', requireAdmin, (req, res) => {
+    const role = req.session.role;
     if (role !== 'Super Admin' && role !== 'HR Admin Supervisor') {
       res.status(403).json({ error: 'Only Super Admin or HR Admin Supervisor can onboard staff.' });
       return;
@@ -1345,13 +1272,13 @@ export function createApiApp() {
       return;
     }
     const approve = Boolean(req.body?.approve);
-    const assignedRole = String(req.body?.assignedRole || 'Reception Admin') as AdminRole;
+    const assignedRole = String(req.body?.assignedRole || 'Reception Admin');
 
     if (!approve) {
       appItem.status = 'rejected';
-      appItem.reviewedBy = req.session!.username || 'Admin';
+      appItem.reviewedBy = req.session.username || 'Admin';
       appItem.updatedAt = Date.now();
-      pushAuditLog(req.session!.username || 'Admin', role, req.session!.sub, 'ADMIN_APP_REJECTED', String(appItem.desiredAdminUsername), 'Declined');
+      pushAuditLog(req.session.username || 'Admin', role, req.session.sub, 'ADMIN_APP_REJECTED', String(appItem.desiredAdminUsername), 'Declined');
       saveState();
       res.json({ ok: true });
       return;
@@ -1385,21 +1312,21 @@ export function createApiApp() {
       slotIndex: assignedRole === 'Super Admin' ? superCount + 1 : assignedRole === 'Guild Master Admin Supervisor' ? gmSupCount + 1 : 0,
       passwordHash: String(appItem.desiredPasswordHash),
       active: true,
-      createdBy: req.session!.username || 'Admin',
+      createdBy: req.session.username || 'Admin',
       createdAt: now,
       updatedAt: now,
     };
     state.admins.push(newAdmin);
     appItem.status = 'approved';
     appItem.assignedRole = assignedRole;
-    appItem.reviewedBy = req.session!.username || 'Admin';
+    appItem.reviewedBy = req.session.username || 'Admin';
     appItem.updatedAt = now;
-    pushAuditLog(req.session!.username || 'Admin', role, req.session!.sub, 'ADMIN_HIRED', `${newAdmin.username} (${appItem.ign})`, `Onboarded as ${assignedRole}`);
+    pushAuditLog(req.session.username || 'Admin', role, req.session.sub, 'ADMIN_HIRED', `${newAdmin.username} (${appItem.ign})`, `Onboarded as ${assignedRole}`);
     saveState();
     res.json({ ok: true, admin: sanitizeAdminForClient(newAdmin) });
   });
 
-  app.post('/api/admin/promotions', requireAdmin, (req: AuthedRequest, res) => {
+  app.post('/api/admin/promotions', requireAdmin, (req, res) => {
     const requestedRole = String(req.body?.requestedRole || '').trim();
     const justification = String(req.body?.justification || '').trim();
     if (justification.length < 20) {
@@ -1410,10 +1337,10 @@ export function createApiApp() {
     const id = `promo_${now}_${crypto.randomBytes(3).toString('hex')}`;
     state.promotionRequests.unshift({
       id,
-      staffUid: req.session!.sub,
-      staffAdminId: req.session!.adminId || '',
-      staffUsername: req.session!.username || 'Staff',
-      currentRole: req.session!.role || 'Reception Admin',
+      staffUid: req.session.sub,
+      staffAdminId: req.session.adminId || '',
+      staffUsername: req.session.username || 'Staff',
+      currentRole: req.session.role || 'Reception Admin',
       requestedRole,
       justification,
       status: 'pending',
@@ -1421,13 +1348,13 @@ export function createApiApp() {
       createdAt: now,
       updatedAt: now,
     });
-    pushAuditLog(req.session!.username || 'Admin', req.session!.role!, req.session!.sub, 'PROMOTION_REQUESTED', req.session!.username || '', `Requested ${requestedRole}`);
+    pushAuditLog(req.session.username || 'Admin', req.session.role, req.session.sub, 'PROMOTION_REQUESTED', req.session.username || '', `Requested ${requestedRole}`);
     saveState();
     res.json({ ok: true });
   });
 
-  app.post('/api/admin/promotions/:promoId/resolve', requireAdmin, (req: AuthedRequest, res) => {
-    const role = req.session!.role!;
+  app.post('/api/admin/promotions/:promoId/resolve', requireAdmin, (req, res) => {
+    const role = req.session.role;
     if (role !== 'Super Admin' && role !== 'HR Admin Supervisor' && role !== 'HR Supervisor Admin') {
       res.status(403).json({ error: 'Insufficient permissions.' });
       return;
@@ -1438,17 +1365,8 @@ export function createApiApp() {
       return;
     }
     const approve = Boolean(req.body?.approve);
-    const requestedRole = String(promo.requestedRole) as AdminRole;
-    const validRoles: AdminRole[] = [
-      'Super Admin',
-      'Guild Master Admin Supervisor',
-      'Guild Master Admin',
-      'HR Supervisor Admin',
-      'HR Admin',
-      'HR Admin Supervisor',
-      'Reception Admin',
-    ];
-    if (approve && !validRoles.includes(requestedRole)) {
+    const requestedRole = String(promo.requestedRole);
+    if (approve && !VALID_ROLES.includes(requestedRole)) {
       res.status(400).json({ error: 'Invalid requested role.' });
       return;
     }
@@ -1474,33 +1392,23 @@ export function createApiApp() {
       }
     }
     promo.status = approve ? 'approved' : 'rejected';
-    promo.reviewedBy = req.session!.username || 'Admin';
+    promo.reviewedBy = req.session.username || 'Admin';
     promo.updatedAt = Date.now();
-    pushAuditLog(req.session!.username || 'Admin', role, req.session!.sub, approve ? 'PROMOTION_APPROVED' : 'PROMOTION_REJECTED', String(promo.staffUsername), String(promo.requestedRole));
+    pushAuditLog(req.session.username || 'Admin', role, req.session.sub, approve ? 'PROMOTION_APPROVED' : 'PROMOTION_REJECTED', String(promo.staffUsername), String(promo.requestedRole));
     saveState();
     res.json({ ok: true });
   });
 
-  app.post('/api/admin/staff/:adminId/role', requireAdmin, (req: AuthedRequest, res) => {
-    const actorRole = req.session!.role!;
+  app.post('/api/admin/staff/:adminId/role', requireAdmin, (req, res) => {
+    const actorRole = req.session.role;
     if (actorRole !== 'Super Admin') {
       res.status(403).json({ error: 'Only Super Admin can directly promote or change staff roles.' });
       return;
     }
 
     const targetAdminId = String(req.params.adminId || '').trim().toLowerCase();
-    const newRole = String(req.body?.role || '').trim() as AdminRole;
-    const validRoles: AdminRole[] = [
-      'Super Admin',
-      'Guild Master Admin Supervisor',
-      'Guild Master Admin',
-      'HR Supervisor Admin',
-      'HR Admin',
-      'HR Admin Supervisor',
-      'Reception Admin',
-    ];
-
-    if (!validRoles.includes(newRole)) {
+    const newRole = String(req.body?.role || '').trim();
+    if (!VALID_ROLES.includes(newRole)) {
       res.status(400).json({ error: 'Invalid admin role selected.' });
       return;
     }
@@ -1547,9 +1455,9 @@ export function createApiApp() {
     target.updatedAt = Date.now();
 
     pushAuditLog(
-      req.session!.username || 'Super Admin',
+      req.session.username || 'Super Admin',
       actorRole,
-      req.session!.sub,
+      req.session.sub,
       'ADMIN_DIRECT_PROMOTION',
       `${target.username} (${target.adminId})`,
       `Changed role directly from ${previousRole} to ${newRole}`
@@ -1558,15 +1466,15 @@ export function createApiApp() {
     res.json({ ok: true, admin: sanitizeAdminForClient(target) });
   });
 
-  app.post('/api/admin/staff/:adminId/revoke', requireAdmin, (req: AuthedRequest, res) => {
-    const actorRole = req.session!.role!;
+  app.post('/api/admin/staff/:adminId/revoke', requireAdmin, (req, res) => {
+    const actorRole = req.session.role;
     if (actorRole !== 'Super Admin') {
       res.status(403).json({ error: 'Only Super Admin can remove admins.' });
       return;
     }
 
     const targetAdminId = String(req.params.adminId || '').trim().toLowerCase();
-    if (targetAdminId === String(req.session!.adminId || '').toLowerCase()) {
+    if (targetAdminId === String(req.session.adminId || '').toLowerCase()) {
       res.status(400).json({ error: 'You cannot remove your own active Super Admin session.' });
       return;
     }
@@ -1593,9 +1501,9 @@ export function createApiApp() {
     target.updatedAt = Date.now();
 
     pushAuditLog(
-      req.session!.username || 'Super Admin',
+      req.session.username || 'Super Admin',
       actorRole,
-      req.session!.sub,
+      req.session.sub,
       'ADMIN_REMOVED',
       `${target.username} (${target.adminId})`,
       `Removed from ${previousRole} and revoked Admin Portal access`
@@ -1604,15 +1512,15 @@ export function createApiApp() {
     res.json({ ok: true, admin: sanitizeAdminForClient(target) });
   });
 
-  app.delete('/api/admin/staff/:adminId', requireAdmin, (req: AuthedRequest, res) => {
-    const actorRole = req.session!.role!;
+  app.delete('/api/admin/staff/:adminId', requireAdmin, (req, res) => {
+    const actorRole = req.session.role;
     if (actorRole !== 'Super Admin') {
       res.status(403).json({ error: 'Only Super Admin can delete admin accounts.' });
       return;
     }
 
     const targetAdminId = String(req.params.adminId || '').trim().toLowerCase();
-    if (targetAdminId === String(req.session!.adminId || '').toLowerCase()) {
+    if (targetAdminId === String(req.session.adminId || '').toLowerCase()) {
       res.status(400).json({ error: 'You cannot delete your own active Super Admin session.' });
       return;
     }
@@ -1634,15 +1542,15 @@ export function createApiApp() {
     for (const promo of state.promotionRequests) {
       if (promo.staffAdminId === target.adminId && promo.status === 'pending') {
         promo.status = 'rejected';
-        promo.reviewedBy = req.session!.username || 'Super Admin';
+        promo.reviewedBy = req.session.username || 'Super Admin';
         promo.updatedAt = Date.now();
       }
     }
 
     pushAuditLog(
-      req.session!.username || 'Super Admin',
+      req.session.username || 'Super Admin',
       actorRole,
-      req.session!.sub,
+      req.session.sub,
       'ADMIN_ACCOUNT_DELETED',
       `${target.username} (${target.adminId})`,
       `Permanently deleted admin account (previous role: ${target.role})`
@@ -1655,7 +1563,7 @@ export function createApiApp() {
     res.json({ messages: state.supportMessages[req.params.threadId] || [] });
   });
 
-  app.post('/api/admin/support/:threadId/messages', requireAdmin, (req: AuthedRequest, res) => {
+  app.post('/api/admin/support/:threadId/messages', requireAdmin, (req, res) => {
     const thread = state.supportThreads.find((t) => t.id === req.params.threadId);
     if (!thread) {
       res.status(404).json({ error: 'Support thread not found.' });
@@ -1669,8 +1577,8 @@ export function createApiApp() {
     const now = Date.now();
     const msg = {
       id: `msg_${now}_${crypto.randomBytes(2).toString('hex')}`,
-      senderUid: req.session!.sub,
-      senderName: `Admin Team · ${req.session!.username}`,
+      senderUid: req.session.sub,
+      senderName: `Admin Team · ${req.session.username}`,
       senderType: 'admin',
       text: text.slice(0, 1500),
       createdAt: now,
@@ -1683,8 +1591,8 @@ export function createApiApp() {
     res.json({ ok: true, message: msg });
   });
 
-  app.post('/api/admin/server-config', requireAdmin, (req: AuthedRequest, res) => {
-    const role = req.session!.role!;
+  app.post('/api/admin/server-config', requireAdmin, (req, res) => {
+    const role = req.session.role;
     if (role !== 'Super Admin' && role !== 'Guild Master Admin Supervisor' && role !== 'Guild Master Admin') {
       res.status(403).json({ error: 'Insufficient permissions.' });
       return;
@@ -1695,7 +1603,7 @@ export function createApiApp() {
       onlinePlayers: Math.max(0, Number(req.body?.onlinePlayers || 0)),
       maxPlayers: Math.max(1, Number(req.body?.maxPlayers || 100)),
       motd: String(req.body?.motd || '').trim().slice(0, 200),
-      updatedBy: req.session!.username || 'Admin',
+      updatedBy: req.session.username || 'Admin',
       updatedAt: Date.now(),
     };
     if (role === 'Super Admin' && req.body?.serverIp) {
@@ -1706,10 +1614,49 @@ export function createApiApp() {
         updatedAt: Date.now(),
       };
     }
-    pushAuditLog(req.session!.username || 'Admin', role, req.session!.sub, 'SERVER_CONFIG_UPDATED', 'server_config', 'Updated realm config');
+    pushAuditLog(req.session.username || 'Admin', role, req.session.sub, 'SERVER_CONFIG_UPDATED', 'server_config', 'Updated realm config');
     saveState();
     res.json({ ok: true, serverConfigPublic: state.serverConfigPublic, serverConfigPrivate: state.serverConfigPrivate });
   });
 
+  app.use('/api', (_req, res) => {
+    res.status(404).json({ error: 'API endpoint not found.' });
+  });
+
+  app.use((err, _req, res, _next) => {
+    console.error('API Error:', err);
+    if (!res.headersSent) {
+      res.status(500).json({ error: err?.message || 'Internal server error.' });
+    }
+  });
+
   return app;
+}
+
+let cachedApp;
+
+export default function handler(req, res) {
+  try {
+    if (!cachedApp) {
+      cachedApp = createApiApp();
+    }
+    if (req.url && req.url.startsWith('/api/index')) {
+      const urlObj = new URL(req.url, 'http://localhost');
+      const originalPath = urlObj.searchParams.get('__path');
+      if (originalPath) {
+        const normalizedPath = originalPath.startsWith('/') ? originalPath : `/${originalPath}`;
+        urlObj.searchParams.delete('__path');
+        const qs = urlObj.searchParams.toString();
+        req.url = normalizedPath + (qs ? `?${qs}` : '');
+      }
+    }
+    return cachedApp(req, res);
+  } catch (err) {
+    console.error('Handler Error:', err);
+    if (!res.headersSent) {
+      res.statusCode = 500;
+      res.setHeader('Content-Type', 'application/json');
+      res.end(JSON.stringify({ error: err?.message || 'Serverless invocation error.' }));
+    }
+  }
 }

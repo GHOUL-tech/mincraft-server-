@@ -12,6 +12,7 @@ import {
 } from 'lucide-react';
 import { useApp } from '../context/AppContext';
 import { storage } from '../lib/firebase';
+import { parseJsonResponse } from '../lib/http';
 import { CommunityPost, PostComment } from '../types';
 
 function formatDate(ts: unknown): string {
@@ -72,7 +73,7 @@ function PostCard({
     try {
       const res = await fetch(`/api/community/posts/${post.id}/comments`);
       if (res.ok) {
-        const data = (await res.json()) as { comments?: PostComment[] };
+        const data = await parseJsonResponse<{ comments?: PostComment[] }>(res);
         if (Array.isArray(data.comments)) setComments(data.comments);
       }
     } catch {
@@ -99,7 +100,7 @@ function PostCard({
         headers: { Authorization: `Bearer ${authToken}` },
       });
       if (res.ok) {
-        const data = (await res.json()) as { liked: boolean; likesCount: number };
+        const data = await parseJsonResponse<{ liked: boolean; likesCount: number }>(res);
         setLiked(data.liked);
         setLikesCount(data.likesCount);
         await onRefresh();
@@ -128,7 +129,7 @@ function PostCard({
         body: JSON.stringify({ text: clean }),
       });
       if (res.ok) {
-        const data = (await res.json()) as { commentsCount: number };
+        const data = await parseJsonResponse<{ commentsCount: number }>(res);
         setCommentsCount(data.commentsCount);
         setCommentText('');
         await loadComments();
@@ -330,7 +331,7 @@ export function CommunityPage() {
           },
           body: JSON.stringify({ dataUrl }),
         });
-        const upJson = (await upRes.json()) as { imageUrl?: string; storagePath?: string; error?: string };
+        const upJson = await parseJsonResponse<{ imageUrl?: string; storagePath?: string; error?: string }>(upRes);
         if (!upRes.ok || !upJson.imageUrl) {
           throw new Error(upJson.error || 'Image upload failed.');
         }
@@ -351,7 +352,7 @@ export function CommunityPage() {
           storagePath,
         }),
       });
-      const postJson = (await postRes.json()) as { ok?: boolean; error?: string };
+      const postJson = await parseJsonResponse<{ ok?: boolean; error?: string }>(postRes);
       if (!postRes.ok || !postJson.ok) {
         throw new Error(postJson.error || 'Failed to publish post.');
       }
@@ -376,22 +377,28 @@ export function CommunityPage() {
       return;
     }
 
-    const res = await fetch('/api/community/reports', {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${authToken}`,
-      },
-      body: JSON.stringify({
-        postId: reportingPost.id,
-        reason: reportReason.trim(),
-      }),
-    });
-    if (res.ok) {
+    try {
+      const res = await fetch('/api/community/reports', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${authToken}`,
+        },
+        body: JSON.stringify({
+          postId: reportingPost.id,
+          reason: reportReason.trim(),
+        }),
+      });
+      const data = await parseJsonResponse<{ ok?: boolean; error?: string }>(res);
+      if (!res.ok || !data.ok) {
+        throw new Error(data.error || 'Failed to submit report.');
+      }
       setReportingPost(null);
       setReportReason('');
       setReportNotice('Report sent to the Admin moderation queue.');
       setTimeout(() => setReportNotice(''), 4000);
+    } catch (err) {
+      setReportNotice(err instanceof Error ? err.message : 'Failed to submit report.');
     }
   };
 

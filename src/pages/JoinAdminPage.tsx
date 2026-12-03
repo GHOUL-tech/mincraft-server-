@@ -2,6 +2,7 @@ import React, { useState } from 'react';
 import { ArrowLeft, CheckCircle2, Lock, ShieldCheck } from 'lucide-react';
 import { useApp } from '../context/AppContext';
 import { ALL_COUNTRIES } from '../lib/countries';
+import { parseJsonResponse } from '../lib/http';
 
 export function JoinAdminPage() {
   const { authToken, playerProfile, serverConfigPublic, setPage } = useApp();
@@ -116,7 +117,7 @@ export function JoinAdminPage() {
           scenarioResponse: scenarioResponse.trim(),
         }),
       });
-      const json = (await res.json()) as { ok?: boolean; error?: string };
+      const json = await parseJsonResponse<{ ok?: boolean; error?: string }>(res);
       if (!res.ok || !json.ok) {
         throw new Error(json.error || 'Failed to submit application.');
       }

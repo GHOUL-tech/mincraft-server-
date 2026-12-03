@@ -4,6 +4,7 @@ import { CheckCircle2, ShieldAlert, UserPlus } from 'lucide-react';
 import { useApp } from '../context/AppContext';
 import { ALL_COUNTRIES } from '../lib/countries';
 import { db } from '../lib/firebase';
+import { parseJsonResponse } from '../lib/http';
 
 export function AuthPage() {
   const {
@@ -100,12 +101,12 @@ export function AuthPage() {
           password,
         }),
       });
-      const regJson = (await regRes.json()) as {
+      const regJson = await parseJsonResponse<{
         ok?: boolean;
         id?: string;
         passwordHash?: string;
         error?: string;
-      };
+      }>(regRes);
       if (!regRes.ok || !regJson.ok || !regJson.id || !regJson.passwordHash) {
         throw new Error(regJson.error || 'Registration failed.');
       }

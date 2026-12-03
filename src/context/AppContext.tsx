@@ -24,6 +24,7 @@ import {
   auth,
   db,
 } from '../lib/firebase';
+import { parseJsonResponse } from '../lib/http';
 import {
   AdminAccount,
   AdminRole,
@@ -100,11 +101,11 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     try {
       const res = await fetch('/api/public/bootstrap');
       if (!res.ok) return;
-      const data = (await res.json()) as {
+      const data = await parseJsonResponse<{
         serverConfigPublic?: ServerConfigPublic;
         news?: NewsPost[];
         communityPosts?: CommunityPost[];
-      };
+      }>(res);
       if (data.serverConfigPublic) setServerConfigPublic(data.serverConfigPublic);
       if (Array.isArray(data.news)) setNewsList(data.news);
       if (Array.isArray(data.communityPosts)) setCommunityPosts(data.communityPosts);
@@ -306,43 +307,50 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         return { ok: false, message: 'Please enter both your email address and password.' };
       }
 
-      const res = await fetch('/api/auth/login-player', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ email: cleanEmail, password }),
-      });
-      const data = (await res.json()) as {
-        ok?: boolean;
-        token?: string;
-        playerProfile?: UserProfile;
-        serverConfigPrivate?: ServerConfigPrivate | null;
-        error?: string;
-      };
+      try {
+        const res = await fetch('/api/auth/login-player', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ email: cleanEmail, password }),
+        });
+        const data = await parseJsonResponse<{
+          ok?: boolean;
+          token?: string;
+          playerProfile?: UserProfile;
+          serverConfigPrivate?: ServerConfigPrivate | null;
+          error?: string;
+        }>(res);
 
-      if (!res.ok || !data.ok || !data.token || !data.playerProfile) {
-        // Also try Firebase Email/Password natively if it exists solely in Firebase Auth
-        try {
-          const cred = await signInWithEmailAndPassword(auth, cleanEmail, password);
-          await loadProfilesForUser(cred.user);
-          return { ok: true, message: 'Signed in successfully.' };
-        } catch {
-          return {
-            ok: false,
-            message: data.error || 'Invalid email or password.',
-          };
+        if (!res.ok || !data.ok || !data.token || !data.playerProfile) {
+          // Also try Firebase Email/Password natively if it exists solely in Firebase Auth
+          try {
+            const cred = await signInWithEmailAndPassword(auth, cleanEmail, password);
+            await loadProfilesForUser(cred.user);
+            return { ok: true, message: 'Signed in successfully.' };
+          } catch {
+            return {
+              ok: false,
+              message: data.error || 'Invalid email or password.',
+            };
+          }
         }
+
+        setAuthToken(data.token);
+        setPlayerProfile(data.playerProfile);
+        if (data.serverConfigPrivate) {
+          setServerConfigPrivate(data.serverConfigPrivate);
+        }
+
+        // Silently establish Firebase Auth session too if Email/Password provider is enabled
+        signInWithEmailAndPassword(auth, cleanEmail, password).catch(() => {});
+
+        return { ok: true, message: 'Signed in successfully.' };
+      } catch (err) {
+        return {
+          ok: false,
+          message: err instanceof Error ? err.message : 'Unable to reach authentication server.',
+        };
       }
-
-      setAuthToken(data.token);
-      setPlayerProfile(data.playerProfile);
-      if (data.serverConfigPrivate) {
-        setServerConfigPrivate(data.serverConfigPrivate);
-      }
-
-      // Silently establish Firebase Auth session too if Email/Password provider is enabled
-      signInWithEmailAndPassword(auth, cleanEmail, password).catch(() => {});
-
-      return { ok: true, message: 'Signed in successfully.' };
     },
     [loadProfilesForUser]
   );
@@ -354,33 +362,40 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       return { ok: false, message: 'Admin ID and Password are required.' };
     }
 
-    const res = await fetch('/api/auth/verify-admin', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ adminId: trimmedId, password }),
-    });
-    const data = (await res.json()) as {
-      valid?: boolean;
-      token?: string;
-      adminProfile?: AdminAccount;
-      serverConfigPrivate?: ServerConfigPrivate;
-      error?: string;
-    };
+    try {
+      const res = await fetch('/api/auth/verify-admin', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ adminId: trimmedId, password }),
+      });
+      const data = await parseJsonResponse<{
+        valid?: boolean;
+        token?: string;
+        adminProfile?: AdminAccount;
+        serverConfigPrivate?: ServerConfigPrivate;
+        error?: string;
+      }>(res);
 
-    if (!res.ok || !data.valid || !data.token || !data.adminProfile) {
-      return { ok: false, message: data.error || 'Invalid Admin ID or Password.' };
-    }
+      if (!res.ok || !data.valid || !data.token || !data.adminProfile) {
+        return { ok: false, message: data.error || 'Invalid Admin ID or Password.' };
+      }
 
-    setAuthToken(data.token);
-    setAdminProfile(data.adminProfile);
-    if (data.serverConfigPrivate) {
-      setServerConfigPrivate(data.serverConfigPrivate);
+      setAuthToken(data.token);
+      setAdminProfile(data.adminProfile);
+      if (data.serverConfigPrivate) {
+        setServerConfigPrivate(data.serverConfigPrivate);
+      }
+      setAdminPortalUnlocked(true);
+      setIsAdminSessionActive(true);
+      setShowAdminLoginModal(false);
+      setPage('admin-portal');
+      return { ok: true, message: 'Welcome to The Lost Soles Admin Portal.' };
+    } catch (err) {
+      return {
+        ok: false,
+        message: err instanceof Error ? err.message : 'Unable to reach Admin authentication service.',
+      };
     }
-    setAdminPortalUnlocked(true);
-    setIsAdminSessionActive(true);
-    setShowAdminLoginModal(false);
-    setPage('admin-portal');
-    return { ok: true, message: 'Welcome to The Lost Soles Admin Portal.' };
   }, []);
 
   const logoutAll = useCallback(async () => {
@@ -405,10 +420,10 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
           headers: { Authorization: `Bearer ${authToken}` },
         });
         if (res.ok) {
-          const data = (await res.json()) as {
+          const data = await parseJsonResponse<{
             playerProfile?: UserProfile;
             serverConfigPrivate?: ServerConfigPrivate | null;
-          };
+          }>(res);
           if (data.playerProfile) setPlayerProfile(data.playerProfile);
           if (data.serverConfigPrivate) setServerConfigPrivate(data.serverConfigPrivate);
         }

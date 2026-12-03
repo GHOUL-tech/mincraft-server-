@@ -26,6 +26,7 @@ import { useApp } from '../context/AppContext';
 import { getCountryFlag } from '../lib/countries';
 import { sendApprovalEmail } from '../lib/emailjs';
 import { storage } from '../lib/firebase';
+import { parseJsonResponse } from '../lib/http';
 import {
   ADMIN_ROLES,
   AdminAccount,
@@ -199,7 +200,7 @@ export function AdminPortalPage() {
         headers: { Authorization: `Bearer ${authToken}` },
       });
       if (!res.ok) return;
-      const data = (await res.json()) as {
+      const data = await parseJsonResponse<{
         pendingUsers?: PendingUser[];
         usersList?: UserProfile[];
         adminsList?: AdminAccount[];
@@ -210,7 +211,7 @@ export function AdminPortalPage() {
         auditLogs?: AuditLog[];
         supportThreads?: SupportThread[];
         serverConfigPrivate?: ServerConfigPrivate;
-      };
+      }>(res);
       if (Array.isArray(data.pendingUsers)) setPendingUsers(data.pendingUsers);
       if (Array.isArray(data.usersList)) setUsersList(data.usersList);
       if (Array.isArray(data.adminsList)) setAdminsList(data.adminsList);
@@ -244,7 +245,7 @@ export function AdminPortalPage() {
         headers: { Authorization: `Bearer ${authToken}` },
       });
       if (res.ok) {
-        const data = (await res.json()) as { messages?: SupportMessage[] };
+        const data = await parseJsonResponse<{ messages?: SupportMessage[] }>(res);
         if (Array.isArray(data.messages)) setThreadMessages(data.messages);
       }
     } catch {
@@ -305,7 +306,7 @@ export function AdminPortalPage() {
         },
         body: JSON.stringify({ pendingId: pending.id }),
       });
-      const data = (await res.json()) as { ok?: boolean; serverCode?: string; error?: string };
+      const data = await parseJsonResponse<{ ok?: boolean; serverCode?: string; error?: string }>(res);
       if (!res.ok || !data.ok || !data.serverCode) {
         throw new Error(data.error || 'Failed to approve registration.');
       }
@@ -335,7 +336,7 @@ export function AdminPortalPage() {
         },
         body: JSON.stringify({ pendingId: pending.id }),
       });
-      const data = (await res.json()) as { ok?: boolean; error?: string };
+      const data = await parseJsonResponse<{ ok?: boolean; error?: string }>(res);
       if (!res.ok || !data.ok) {
         throw new Error(data.error || 'Failed to reject registration.');
       }
@@ -364,7 +365,7 @@ export function AdminPortalPage() {
         },
         body: JSON.stringify({ targetUserId: banTarget.id, reason: cleanReason }),
       });
-      const data = (await res.json()) as { ok?: boolean; mode?: 'direct' | 'pending'; error?: string };
+      const data = await parseJsonResponse<{ ok?: boolean; mode?: 'direct' | 'pending'; error?: string }>(res);
       if (!res.ok || !data.ok) {
         throw new Error(data.error || 'Ban action failed.');
       }
@@ -392,7 +393,7 @@ export function AdminPortalPage() {
         },
         body: JSON.stringify({ banId: req.id, approve }),
       });
-      const data = (await res.json()) as { ok?: boolean; error?: string };
+      const data = await parseJsonResponse<{ ok?: boolean; error?: string }>(res);
       if (!res.ok || !data.ok) {
         throw new Error(data.error || 'Failed to resolve ban request.');
       }
@@ -416,7 +417,7 @@ export function AdminPortalPage() {
         },
         body: JSON.stringify({ text: clean }),
       });
-      const data = (await res.json()) as { ok?: boolean; error?: string };
+      const data = await parseJsonResponse<{ ok?: boolean; error?: string }>(res);
       if (!res.ok || !data.ok) {
         throw new Error(data.error || 'Failed to send reply.');
       }
@@ -440,7 +441,7 @@ export function AdminPortalPage() {
         },
         body: JSON.stringify({ text: adminCommentText.trim() }),
       });
-      const data = (await res.json()) as { ok?: boolean; error?: string };
+      const data = await parseJsonResponse<{ ok?: boolean; error?: string }>(res);
       if (!res.ok || !data.ok) {
         throw new Error(data.error || 'Failed to post official comment.');
       }
@@ -467,7 +468,7 @@ export function AdminPortalPage() {
         method: 'DELETE',
         headers: { Authorization: `Bearer ${authToken}` },
       });
-      const data = (await res.json()) as { ok?: boolean; error?: string };
+      const data = await parseJsonResponse<{ ok?: boolean; error?: string }>(res);
       if (!res.ok || !data.ok) {
         throw new Error(data.error || 'Failed to delete community post.');
       }
@@ -496,7 +497,7 @@ export function AdminPortalPage() {
         },
         body: JSON.stringify({ action: 'delete' }),
       });
-      const data = (await res.json()) as { ok?: boolean; error?: string };
+      const data = await parseJsonResponse<{ ok?: boolean; error?: string }>(res);
       if (!res.ok || !data.ok) {
         throw new Error(data.error || 'Failed to delete reported post.');
       }
@@ -518,7 +519,7 @@ export function AdminPortalPage() {
         },
         body: JSON.stringify({ action: 'dismiss' }),
       });
-      const data = (await res.json()) as { ok?: boolean; error?: string };
+      const data = await parseJsonResponse<{ ok?: boolean; error?: string }>(res);
       if (!res.ok || !data.ok) {
         throw new Error(data.error || 'Failed to dismiss report.');
       }
@@ -546,7 +547,7 @@ export function AdminPortalPage() {
           imageUrl: newsImageUrl.trim(),
         }),
       });
-      const data = (await res.json()) as { ok?: boolean; error?: string };
+      const data = await parseJsonResponse<{ ok?: boolean; error?: string }>(res);
       if (!res.ok || !data.ok) {
         throw new Error(data.error || 'Failed to publish announcement.');
       }
@@ -568,7 +569,7 @@ export function AdminPortalPage() {
         method: 'DELETE',
         headers: { Authorization: `Bearer ${authToken}` },
       });
-      const data = (await res.json()) as { ok?: boolean; error?: string };
+      const data = await parseJsonResponse<{ ok?: boolean; error?: string }>(res);
       if (!res.ok || !data.ok) {
         throw new Error(data.error || 'Failed to delete announcement.');
       }
@@ -592,7 +593,7 @@ export function AdminPortalPage() {
         },
         body: JSON.stringify({ reason: flagNewsReason.trim() }),
       });
-      const data = (await res.json()) as { ok?: boolean; error?: string };
+      const data = await parseJsonResponse<{ ok?: boolean; error?: string }>(res);
       if (!res.ok || !data.ok) {
         throw new Error(data.error || 'Failed to flag announcement.');
       }
@@ -613,7 +614,7 @@ export function AdminPortalPage() {
         method: 'POST',
         headers: { Authorization: `Bearer ${authToken}` },
       });
-      const data = (await res.json()) as { ok?: boolean; recruitmentOpen?: boolean; error?: string };
+      const data = await parseJsonResponse<{ ok?: boolean; recruitmentOpen?: boolean; error?: string }>(res);
       if (!res.ok || !data.ok) {
         throw new Error(data.error || 'Failed to toggle recruitment.');
       }
@@ -649,7 +650,7 @@ export function AdminPortalPage() {
         },
         body: JSON.stringify({ approve: true, assignedRole }),
       });
-      const data = (await res.json()) as { ok?: boolean; error?: string };
+      const data = await parseJsonResponse<{ ok?: boolean; error?: string }>(res);
       if (!res.ok || !data.ok) {
         throw new Error(data.error || 'Failed to approve admin application.');
       }
@@ -670,7 +671,7 @@ export function AdminPortalPage() {
         },
         body: JSON.stringify({ approve: false }),
       });
-      const data = (await res.json()) as { ok?: boolean; error?: string };
+      const data = await parseJsonResponse<{ ok?: boolean; error?: string }>(res);
       if (!res.ok || !data.ok) {
         throw new Error(data.error || 'Failed to reject application.');
       }
@@ -699,7 +700,7 @@ export function AdminPortalPage() {
           justification: promoJustification.trim(),
         }),
       });
-      const data = (await res.json()) as { ok?: boolean; error?: string };
+      const data = await parseJsonResponse<{ ok?: boolean; error?: string }>(res);
       if (!res.ok || !data.ok) {
         throw new Error(data.error || 'Failed to submit promotion request.');
       }
@@ -721,7 +722,7 @@ export function AdminPortalPage() {
         },
         body: JSON.stringify({ approve }),
       });
-      const data = (await res.json()) as { ok?: boolean; error?: string };
+      const data = await parseJsonResponse<{ ok?: boolean; error?: string }>(res);
       if (!res.ok || !data.ok) {
         throw new Error(data.error || 'Failed to resolve promotion request.');
       }
@@ -757,7 +758,7 @@ export function AdminPortalPage() {
         },
         body: JSON.stringify({ role: nextRole }),
       });
-      const data = (await res.json()) as { ok?: boolean; error?: string };
+      const data = await parseJsonResponse<{ ok?: boolean; error?: string }>(res);
       if (!res.ok || !data.ok) {
         throw new Error(data.error || 'Failed to update staff role.');
       }
@@ -785,7 +786,7 @@ export function AdminPortalPage() {
           Authorization: `Bearer ${authToken}`,
         },
       });
-      const data = (await res.json()) as { ok?: boolean; error?: string };
+      const data = await parseJsonResponse<{ ok?: boolean; error?: string }>(res);
       if (!res.ok || !data.ok) {
         throw new Error(data.error || 'Failed to update admin account.');
       }
@@ -826,7 +827,7 @@ export function AdminPortalPage() {
             : {}),
         }),
       });
-      const data = (await res.json()) as { ok?: boolean; error?: string };
+      const data = await parseJsonResponse<{ ok?: boolean; error?: string }>(res);
       if (!res.ok || !data.ok) {
         throw new Error(data.error || 'Failed to save server configuration.');
       }

@@ -15,6 +15,7 @@ import {
 } from 'lucide-react';
 import { useApp } from '../context/AppContext';
 import { getCountryFlag } from '../lib/countries';
+import { parseJsonResponse } from '../lib/http';
 import { SupportMessage } from '../types';
 
 export function ProfilePage() {
@@ -41,7 +42,7 @@ export function ProfilePage() {
         headers: { Authorization: `Bearer ${authToken}` },
       });
       if (res.ok) {
-        const data = (await res.json()) as { messages?: SupportMessage[] };
+        const data = await parseJsonResponse<{ messages?: SupportMessage[] }>(res);
         if (Array.isArray(data.messages)) {
           setMessages(data.messages);
         }
