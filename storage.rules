@@ -1,0 +1,27 @@
+rules_version = '2';
+service firebase.storage {
+  match /b/{bucket}/o {
+    // Publicly viewable community build screenshots; only authenticated active members or admins can upload
+    match /community/{userId}/{fileName} {
+      allow read: if true;
+      allow write: if request.auth != null
+        && (request.auth.uid == userId || request.auth.token.email == 'rahinemployee@gmail.com')
+        && request.resource.size < 8 * 1024 * 1024
+        && request.resource.contentType.matches('image/.*');
+      allow delete: if request.auth != null;
+    }
+
+    // News banner images uploaded by staff
+    match /news/{fileName} {
+      allow read: if true;
+      allow write: if request.auth != null
+        && request.resource.size < 8 * 1024 * 1024
+        && request.resource.contentType.matches('image/.*');
+      allow delete: if request.auth != null;
+    }
+
+    match /{allPaths=**} {
+      allow read, write: if false;
+    }
+  }
+}

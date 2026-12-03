@@ -1,0 +1,6 @@
+{
+  "name": "The Lost Soles",
+  "description": "Official Minecraft survival server portal, whitelist registration, community showcase, and RBAC staff administration for The Lost Soles.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

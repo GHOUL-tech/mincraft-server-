@@ -1,0 +1,436 @@
+{
+  "entities": {
+    "ServerConfigPublic": {
+      "title": "ServerConfigPublic",
+      "description": "Publicly visible server status, player counts, and admin recruitment visibility toggle.",
+      "type": "object",
+      "properties": {
+        "serverOnline": { "type": "boolean", "description": "Whether the Minecraft server is currently online." },
+        "onlinePlayers": { "type": "number", "description": "Live online player count." },
+        "maxPlayers": { "type": "number", "description": "Maximum player capacity." },
+        "recruitmentOpen": { "type": "boolean", "description": "Global toggle controlling visibility of Join as Admin on Server." },
+        "motd": { "type": "string", "maxLength": 200, "description": "Message of the day shown on the server status widget." },
+        "updatedAt": { "type": "string", "format": "date-time" },
+        "updatedBy": { "type": "string", "maxLength": 80 }
+      },
+      "required": ["serverOnline", "onlinePlayers", "maxPlayers", "recruitmentOpen", "motd", "updatedAt", "updatedBy"]
+    },
+    "ServerConfigPrivate": {
+      "title": "ServerConfigPrivate",
+      "description": "Private server connection info accessible only to approved active players and staff.",
+      "type": "object",
+      "properties": {
+        "serverIp": { "type": "string", "minLength": 3, "maxLength": 120 },
+        "serverPort": { "type": "string", "minLength": 1, "maxLength": 16 },
+        "serverVersion": { "type": "string", "minLength": 2, "maxLength": 40 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["serverIp", "serverPort", "serverVersion", "updatedAt"]
+    },
+    "PendingUser": {
+      "title": "PendingUser",
+      "description": "Player registration awaiting admin review.",
+      "type": "object",
+      "properties": {
+        "ocName": { "type": "string", "minLength": 2, "maxLength": 50 },
+        "ign": { "type": "string", "minLength": 3, "maxLength": 32, "pattern": "^[a-zA-Z0-9_]+$" },
+        "email": { "type": "string", "minLength": 5, "maxLength": 150 },
+        "emailLower": { "type": "string", "minLength": 5, "maxLength": 150 },
+        "age": { "type": "number" },
+        "gender": { "type": "string", "minLength": 1, "maxLength": 40 },
+        "country": { "type": "string", "minLength": 2, "maxLength": 80 },
+        "passwordHash": { "type": "string", "minLength": 16, "maxLength": 256 },
+        "status": { "type": "string", "enum": ["pending", "approved", "rejected"] },
+        "reviewedBy": { "type": "string", "maxLength": 80 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ocName", "ign", "email", "emailLower", "age", "gender", "country", "passwordHash", "status", "createdAt", "updatedAt"]
+    },
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Approved player account containing profile details, server code, and ban state.",
+      "type": "object",
+      "properties": {
+        "authUid": { "type": "string", "maxLength": 128 },
+        "ocName": { "type": "string", "minLength": 2, "maxLength": 50 },
+        "ign": { "type": "string", "minLength": 3, "maxLength": 32, "pattern": "^[a-zA-Z0-9_]+$" },
+        "email": { "type": "string", "minLength": 5, "maxLength": 150 },
+        "emailLower": { "type": "string", "minLength": 5, "maxLength": 150 },
+        "age": { "type": "number" },
+        "gender": { "type": "string", "minLength": 1, "maxLength": 40 },
+        "country": { "type": "string", "minLength": 2, "maxLength": 80 },
+        "passwordHash": { "type": "string", "minLength": 16, "maxLength": 256 },
+        "serverCode": { "type": "string", "minLength": 6, "maxLength": 32 },
+        "serverIp": { "type": "string", "minLength": 3, "maxLength": 120 },
+        "status": { "type": "string", "enum": ["active", "banned"] },
+        "banReason": { "type": "string", "maxLength": 1000 },
+        "bannedBy": { "type": "string", "maxLength": 80 },
+        "approvedBy": { "type": "string", "maxLength": 80 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["authUid", "ocName", "ign", "email", "emailLower", "age", "gender", "country", "passwordHash", "serverCode", "serverIp", "status", "banReason", "approvedBy", "createdAt", "updatedAt"]
+    },
+    "UsersByUid": {
+      "title": "UsersByUid",
+      "description": "UID-keyed index mapping Firebase Auth UID to UserProfile document and active status.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "status": { "type": "string", "enum": ["active", "banned"] },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "status", "updatedAt"]
+    },
+    "AdminAccount": {
+      "title": "AdminAccount",
+      "description": "Staff account with RBAC role and optional slot index.",
+      "type": "object",
+      "properties": {
+        "adminId": { "type": "string", "minLength": 2, "maxLength": 40, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "username": { "type": "string", "minLength": 2, "maxLength": 50 },
+        "email": { "type": "string", "minLength": 5, "maxLength": 150 },
+        "emailLower": { "type": "string", "minLength": 5, "maxLength": 150 },
+        "authUid": { "type": "string", "maxLength": 128 },
+        "role": {
+          "type": "string",
+          "enum": [
+            "Super Admin",
+            "Guild Master Admin Supervisor",
+            "Guild Master Admin",
+            "HR Supervisor Admin",
+            "HR Admin",
+            "HR Admin Supervisor",
+            "Reception Admin"
+          ]
+        },
+        "slotIndex": { "type": "number" },
+        "passwordHash": { "type": "string", "minLength": 16, "maxLength": 256 },
+        "active": { "type": "boolean" },
+        "createdBy": { "type": "string", "maxLength": 80 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["adminId", "username", "email", "emailLower", "authUid", "role", "slotIndex", "passwordHash", "active", "createdBy", "createdAt", "updatedAt"]
+    },
+    "AdminUidLookup": {
+      "title": "AdminUidLookup",
+      "description": "UID-keyed lookup document used by Firestore rules to verify staff role cleanly.",
+      "type": "object",
+      "properties": {
+        "adminId": { "type": "string", "minLength": 2, "maxLength": 40 },
+        "username": { "type": "string", "minLength": 2, "maxLength": 50 },
+        "role": { "type": "string", "minLength": 3, "maxLength": 60 },
+        "active": { "type": "boolean" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["adminId", "username", "role", "active", "updatedAt"]
+    },
+    "AdminRoleSlot": {
+      "title": "AdminRoleSlot",
+      "description": "Slot reservation document enforcing strict maximum slot counts for Super Admin (2) and Guild Master Admin Supervisor (3).",
+      "type": "object",
+      "properties": {
+        "role": { "type": "string", "enum": ["Super Admin", "Guild Master Admin Supervisor"] },
+        "slotIndex": { "type": "number" },
+        "adminId": { "type": "string", "minLength": 2, "maxLength": 40 },
+        "assignedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["role", "slotIndex", "adminId", "assignedAt"]
+    },
+    "NewsPost": {
+      "title": "NewsPost",
+      "description": "Official server news, patch notes, and announcements.",
+      "type": "object",
+      "properties": {
+        "title": { "type": "string", "minLength": 3, "maxLength": 120 },
+        "category": { "type": "string", "enum": ["Patch Notes", "Announcement", "Event", "Maintenance"] },
+        "summary": { "type": "string", "minLength": 10, "maxLength": 300 },
+        "content": { "type": "string", "minLength": 10, "maxLength": 8000 },
+        "imageUrl": { "type": "string", "maxLength": 500 },
+        "authorName": { "type": "string", "minLength": 2, "maxLength": 60 },
+        "authorRole": { "type": "string", "minLength": 2, "maxLength": 60 },
+        "authorUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "flaggedForDeletion": { "type": "boolean" },
+        "flaggedBy": { "type": "string", "maxLength": 80 },
+        "flagReason": { "type": "string", "maxLength": 500 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["title", "category", "summary", "content", "imageUrl", "authorName", "authorRole", "authorUid", "flaggedForDeletion", "flaggedBy", "flagReason", "createdAt", "updatedAt"]
+    },
+    "CommunityPost": {
+      "title": "CommunityPost",
+      "description": "Player-submitted Minecraft screenshot or build showcase.",
+      "type": "object",
+      "properties": {
+        "authorUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "authorName": { "type": "string", "minLength": 2, "maxLength": 60 },
+        "authorIgn": { "type": "string", "minLength": 2, "maxLength": 32 },
+        "authorBadge": { "type": "string", "enum": ["Member", "Admin Team"] },
+        "title": { "type": "string", "minLength": 3, "maxLength": 120 },
+        "caption": { "type": "string", "minLength": 1, "maxLength": 1000 },
+        "imageUrl": { "type": "string", "minLength": 1, "maxLength": 1000 },
+        "storagePath": { "type": "string", "maxLength": 300 },
+        "likesCount": { "type": "number" },
+        "commentsCount": { "type": "number" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["authorUid", "authorName", "authorIgn", "authorBadge", "title", "caption", "imageUrl", "storagePath", "likesCount", "commentsCount", "createdAt", "updatedAt"]
+    },
+    "PostLike": {
+      "title": "PostLike",
+      "description": "User like marker on a community post.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "createdAt"]
+    },
+    "PostComment": {
+      "title": "PostComment",
+      "description": "Comment on a community post.",
+      "type": "object",
+      "properties": {
+        "authorUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "authorName": { "type": "string", "minLength": 2, "maxLength": 60 },
+        "authorBadge": { "type": "string", "enum": ["Member", "Admin Team"] },
+        "text": { "type": "string", "minLength": 1, "maxLength": 800 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["authorUid", "authorName", "authorBadge", "text", "createdAt"]
+    },
+    "PostReport": {
+      "title": "PostReport",
+      "description": "Report submitted by a member flagging a community post.",
+      "type": "object",
+      "properties": {
+        "postId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "postTitle": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "postAuthorName": { "type": "string", "minLength": 1, "maxLength": 60 },
+        "postImageUrl": { "type": "string", "maxLength": 1000 },
+        "postStoragePath": { "type": "string", "maxLength": 300 },
+        "reporterUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "reporterName": { "type": "string", "minLength": 1, "maxLength": 60 },
+        "reason": { "type": "string", "minLength": 5, "maxLength": 500 },
+        "status": { "type": "string", "enum": ["open", "deleted", "dismissed"] },
+        "resolvedBy": { "type": "string", "maxLength": 80 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["postId", "postTitle", "postAuthorName", "postImageUrl", "postStoragePath", "reporterUid", "reporterName", "reason", "status", "resolvedBy", "createdAt", "updatedAt"]
+    },
+    "AdminApplication": {
+      "title": "AdminApplication",
+      "description": "Application submitted by an active player to join the server staff team.",
+      "type": "object",
+      "properties": {
+        "applicantUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "realFullName": { "type": "string", "minLength": 2, "maxLength": 100 },
+        "languagesSpoken": { "type": "string", "minLength": 2, "maxLength": 200 },
+        "fluentEnglish": { "type": "boolean" },
+        "age": { "type": "number" },
+        "country": { "type": "string", "minLength": 2, "maxLength": 80 },
+        "professionalEmail": { "type": "string", "minLength": 5, "maxLength": 150 },
+        "ign": { "type": "string", "minLength": 3, "maxLength": 32 },
+        "primaryDevice": { "type": "string", "enum": ["PC", "Mobile", "Console"] },
+        "whyAdmin": { "type": "string", "minLength": 20, "maxLength": 3000 },
+        "education": { "type": "string", "minLength": 2, "maxLength": 200 },
+        "desiredAdminUsername": { "type": "string", "minLength": 3, "maxLength": 40, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "desiredPasswordHash": { "type": "string", "minLength": 16, "maxLength": 256 },
+        "moderationExperience": { "type": "string", "minLength": 5, "maxLength": 2000 },
+        "hoursPerWeek": { "type": "string", "minLength": 1, "maxLength": 50 },
+        "scenarioResponse": { "type": "string", "minLength": 20, "maxLength": 3000 },
+        "status": { "type": "string", "enum": ["pending", "approved", "rejected"] },
+        "assignedRole": { "type": "string", "maxLength": 60 },
+        "reviewedBy": { "type": "string", "maxLength": 80 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "applicantUid",
+        "realFullName",
+        "languagesSpoken",
+        "fluentEnglish",
+        "age",
+        "country",
+        "professionalEmail",
+        "ign",
+        "primaryDevice",
+        "whyAdmin",
+        "education",
+        "desiredAdminUsername",
+        "desiredPasswordHash",
+        "moderationExperience",
+        "hoursPerWeek",
+        "scenarioResponse",
+        "status",
+        "assignedRole",
+        "reviewedBy",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "BanRequest": {
+      "title": "BanRequest",
+      "description": "Pending ban request submitted by HR Admin for HR Supervisor approval.",
+      "type": "object",
+      "properties": {
+        "targetUserId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "targetIgn": { "type": "string", "minLength": 2, "maxLength": 32 },
+        "targetOcName": { "type": "string", "minLength": 2, "maxLength": 50 },
+        "reason": { "type": "string", "minLength": 15, "maxLength": 1000 },
+        "requestedByUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "requestedByName": { "type": "string", "minLength": 2, "maxLength": 60 },
+        "requestedByRole": { "type": "string", "minLength": 2, "maxLength": 60 },
+        "status": { "type": "string", "enum": ["pending", "approved", "rejected"] },
+        "reviewedBy": { "type": "string", "maxLength": 80 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["targetUserId", "targetIgn", "targetOcName", "reason", "requestedByUid", "requestedByName", "requestedByRole", "status", "reviewedBy", "createdAt", "updatedAt"]
+    },
+    "PromotionRequest": {
+      "title": "PromotionRequest",
+      "description": "Promotion request submitted by Reception Admin.",
+      "type": "object",
+      "properties": {
+        "staffUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "staffAdminId": { "type": "string", "minLength": 2, "maxLength": 40 },
+        "staffUsername": { "type": "string", "minLength": 2, "maxLength": 50 },
+        "currentRole": { "type": "string", "minLength": 2, "maxLength": 60 },
+        "requestedRole": { "type": "string", "minLength": 2, "maxLength": 60 },
+        "justification": { "type": "string", "minLength": 20, "maxLength": 2000 },
+        "status": { "type": "string", "enum": ["pending", "approved", "rejected"] },
+        "reviewedBy": { "type": "string", "maxLength": 80 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["staffUid", "staffAdminId", "staffUsername", "currentRole", "requestedRole", "justification", "status", "reviewedBy", "createdAt", "updatedAt"]
+    },
+    "SupportThread": {
+      "title": "SupportThread",
+      "description": "Live support conversation thread between a player and the Admin Team.",
+      "type": "object",
+      "properties": {
+        "playerUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "playerName": { "type": "string", "minLength": 1, "maxLength": 60 },
+        "playerIgn": { "type": "string", "minLength": 1, "maxLength": 32 },
+        "lastMessage": { "type": "string", "maxLength": 300 },
+        "unreadByAdmin": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["playerUid", "playerName", "playerIgn", "lastMessage", "unreadByAdmin", "createdAt", "updatedAt"]
+    },
+    "SupportMessage": {
+      "title": "SupportMessage",
+      "description": "Message inside a live support thread.",
+      "type": "object",
+      "properties": {
+        "senderUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "senderName": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "senderType": { "type": "string", "enum": ["player", "admin"] },
+        "text": { "type": "string", "minLength": 1, "maxLength": 1500 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["senderUid", "senderName", "senderType", "text", "createdAt"]
+    },
+    "AuditLog": {
+      "title": "AuditLog",
+      "description": "Immutable internal staff audit log tracking approvals, bans, role changes, and announcements.",
+      "type": "object",
+      "properties": {
+        "actorUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "actorName": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "actorRole": { "type": "string", "minLength": 1, "maxLength": 60 },
+        "action": { "type": "string", "minLength": 2, "maxLength": 100 },
+        "target": { "type": "string", "minLength": 1, "maxLength": 150 },
+        "details": { "type": "string", "minLength": 1, "maxLength": 1000 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["actorUid", "actorName", "actorRole", "action", "target", "details", "createdAt"]
+    }
+  },
+  "firestore": {
+    "/server_config/public": {
+      "schema": { "$ref": "#/entities/ServerConfigPublic" },
+      "description": "Public server status and recruitment visibility flag."
+    },
+    "/server_config/private": {
+      "schema": { "$ref": "#/entities/ServerConfigPrivate" },
+      "description": "Private server IP/port configuration visible only to active members and admins."
+    },
+    "/pending_users/{pendingId}": {
+      "schema": { "$ref": "#/entities/PendingUser" },
+      "description": "Pending player registrations submitted via Register Now."
+    },
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Approved player accounts and private server access codes."
+    },
+    "/users_by_uid/{uid}": {
+      "schema": { "$ref": "#/entities/UsersByUid" },
+      "description": "UID-keyed lookup mapping Firebase Auth UID to player profile and ban status."
+    },
+    "/admins/{adminId}": {
+      "schema": { "$ref": "#/entities/AdminAccount" },
+      "description": "Staff accounts with RBAC roles."
+    },
+    "/admins_by_uid/{uid}": {
+      "schema": { "$ref": "#/entities/AdminUidLookup" },
+      "description": "UID-keyed admin role lookup table."
+    },
+    "/admin_slots/{slotId}": {
+      "schema": { "$ref": "#/entities/AdminRoleSlot" },
+      "description": "Enforced slot reservations for capped admin ranks."
+    },
+    "/news/{newsId}": {
+      "schema": { "$ref": "#/entities/NewsPost" },
+      "description": "Official server news and announcements."
+    },
+    "/community_posts/{postId}": {
+      "schema": { "$ref": "#/entities/CommunityPost" },
+      "description": "Community screenshots and build posts."
+    },
+    "/community_posts/{postId}/likes/{userId}": {
+      "schema": { "$ref": "#/entities/PostLike" },
+      "description": "Likes subcollection per community post."
+    },
+    "/community_posts/{postId}/comments/{commentId}": {
+      "schema": { "$ref": "#/entities/PostComment" },
+      "description": "Comments subcollection per community post."
+    },
+    "/reports/{reportId}": {
+      "schema": { "$ref": "#/entities/PostReport" },
+      "description": "Community post reports queue."
+    },
+    "/admin_applications/{appId}": {
+      "schema": { "$ref": "#/entities/AdminApplication" },
+      "description": "Applications submitted via Join as Admin on Server."
+    },
+    "/ban_requests/{banId}": {
+      "schema": { "$ref": "#/entities/BanRequest" },
+      "description": "HR Admin ban requests awaiting HR Supervisor approval."
+    },
+    "/promotion_requests/{promoId}": {
+      "schema": { "$ref": "#/entities/PromotionRequest" },
+      "description": "Reception Admin promotion requests."
+    },
+    "/support_threads/{threadId}": {
+      "schema": { "$ref": "#/entities/SupportThread" },
+      "description": "Live support chat threads."
+    },
+    "/support_threads/{threadId}/messages/{msgId}": {
+      "schema": { "$ref": "#/entities/SupportMessage" },
+      "description": "Individual live support chat messages."
+    },
+    "/audit_logs/{logId}": {
+      "schema": { "$ref": "#/entities/AuditLog" },
+      "description": "Immutable staff audit logs."
+    }
+  }
+}

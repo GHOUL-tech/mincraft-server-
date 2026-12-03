@@ -1,0 +1,799 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global Safety Net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // Core Primitives
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+    function incoming() { return request.resource.data; }
+    function existing() { return resource.data; }
+    function isSignedIn() { return request.auth != null; }
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+    function isBootstrappedSuperAdmin() {
+      return isVerifiedUser() && request.auth.token.email == 'rahinemployee@gmail.com';
+    }
+    function hasAdminDoc() {
+      return isSignedIn() && exists(/databases/$(database)/documents/admins_by_uid/$(request.auth.uid));
+    }
+    function adminLookup() {
+      return get(/databases/$(database)/documents/admins_by_uid/$(request.auth.uid)).data;
+    }
+    function isActiveAdmin() {
+      return isBootstrappedSuperAdmin() || (hasAdminDoc() && adminLookup().active == true);
+    }
+    function roleIs(r) {
+      return hasAdminDoc() && adminLookup().active == true && adminLookup().role == r;
+    }
+    function isSuperAdmin() {
+      return isBootstrappedSuperAdmin() || roleIs('Super Admin');
+    }
+    function isGuildMasterSupervisor() {
+      return roleIs('Guild Master Admin Supervisor');
+    }
+    function isGuildMaster() {
+      return roleIs('Guild Master Admin');
+    }
+    function isHRSupervisor() {
+      return roleIs('HR Supervisor Admin');
+    }
+    function isHRAdmin() {
+      return roleIs('HR Admin');
+    }
+    function isHRAdminSupervisor() {
+      return roleIs('HR Admin Supervisor');
+    }
+    function isReceptionAdmin() {
+      return roleIs('Reception Admin');
+    }
+    function canApprovePlayers() {
+      return isSuperAdmin() || isGuildMasterSupervisor() || isGuildMaster() || isHRSupervisor() || isHRAdmin();
+    }
+    function canModeratePosts() {
+      return isSuperAdmin() || isGuildMasterSupervisor() || isGuildMaster();
+    }
+    function canBanDirectly() {
+      return isSuperAdmin() || isGuildMasterSupervisor() || isGuildMaster();
+    }
+    function isActiveMember() {
+      return isSignedIn()
+        && exists(/databases/$(database)/documents/users_by_uid/$(request.auth.uid))
+        && get(/databases/$(database)/documents/users_by_uid/$(request.auth.uid)).data.status == 'active';
+    }
+    function isActiveMemberOrAdmin() {
+      return isActiveAdmin() || isActiveMember();
+    }
+
+    // Entity Validation Blueprints
+    function isValidServerConfigPublic(d) {
+      return d.keys().hasAll(['serverOnline', 'onlinePlayers', 'maxPlayers', 'recruitmentOpen', 'motd', 'updatedAt', 'updatedBy'])
+        && d.keys().hasOnly(['serverOnline', 'onlinePlayers', 'maxPlayers', 'recruitmentOpen', 'motd', 'updatedAt', 'updatedBy'])
+        && d.serverOnline is bool
+        && d.onlinePlayers is number && d.onlinePlayers >= 0 && d.onlinePlayers <= 10000
+        && d.maxPlayers is number && d.maxPlayers >= 1 && d.maxPlayers <= 10000
+        && d.recruitmentOpen is bool
+        && d.motd is string && d.motd.size() <= 200
+        && d.updatedAt is timestamp
+        && d.updatedBy is string && d.updatedBy.size() >= 1 && d.updatedBy.size() <= 80;
+    }
+
+    function isValidServerConfigPrivate(d) {
+      return d.keys().hasAll(['serverIp', 'serverPort', 'serverVersion', 'updatedAt'])
+        && d.keys().hasOnly(['serverIp', 'serverPort', 'serverVersion', 'updatedAt'])
+        && d.serverIp is string && d.serverIp.size() >= 3 && d.serverIp.size() <= 120
+        && d.serverPort is string && d.serverPort.size() >= 1 && d.serverPort.size() <= 16
+        && d.serverVersion is string && d.serverVersion.size() >= 2 && d.serverVersion.size() <= 40
+        && d.updatedAt is timestamp;
+    }
+
+    function isValidPendingUser(d) {
+      return d.keys().hasAll(['ocName', 'ign', 'email', 'emailLower', 'age', 'gender', 'country', 'passwordHash', 'status', 'createdAt', 'updatedAt'])
+        && d.keys().hasOnly(['ocName', 'ign', 'email', 'emailLower', 'age', 'gender', 'country', 'passwordHash', 'status', 'reviewedBy', 'createdAt', 'updatedAt'])
+        && d.ocName is string && d.ocName.size() >= 2 && d.ocName.size() <= 50
+        && d.ign is string && d.ign.size() >= 3 && d.ign.size() <= 32 && d.ign.matches('^[a-zA-Z0-9_]+$')
+        && d.email is string && d.email.size() >= 5 && d.email.size() <= 150
+        && d.emailLower is string && d.emailLower.size() >= 5 && d.emailLower.size() <= 150
+        && d.age is number && d.age >= 13 && d.age <= 120
+        && d.gender is string && d.gender.size() >= 1 && d.gender.size() <= 40
+        && d.country is string && d.country.size() >= 2 && d.country.size() <= 80
+        && d.passwordHash is string && d.passwordHash.size() >= 16 && d.passwordHash.size() <= 256
+        && d.status in ['pending', 'approved', 'rejected']
+        && (!('reviewedBy' in d) || (d.reviewedBy is string && d.reviewedBy.size() <= 80))
+        && d.createdAt is timestamp
+        && d.updatedAt is timestamp;
+    }
+
+    function isValidUserProfile(d) {
+      return d.keys().hasAll(['authUid', 'ocName', 'ign', 'email', 'emailLower', 'age', 'gender', 'country', 'passwordHash', 'serverCode', 'serverIp', 'status', 'banReason', 'approvedBy', 'createdAt', 'updatedAt'])
+        && d.keys().hasOnly(['authUid', 'ocName', 'ign', 'email', 'emailLower', 'age', 'gender', 'country', 'passwordHash', 'serverCode', 'serverIp', 'status', 'banReason', 'bannedBy', 'approvedBy', 'createdAt', 'updatedAt'])
+        && d.authUid is string && d.authUid.size() <= 128
+        && d.ocName is string && d.ocName.size() >= 2 && d.ocName.size() <= 50
+        && d.ign is string && d.ign.size() >= 3 && d.ign.size() <= 32 && d.ign.matches('^[a-zA-Z0-9_]+$')
+        && d.email is string && d.email.size() >= 5 && d.email.size() <= 150
+        && d.emailLower is string && d.emailLower.size() >= 5 && d.emailLower.size() <= 150
+        && d.age is number && d.age >= 13 && d.age <= 120
+        && d.gender is string && d.gender.size() >= 1 && d.gender.size() <= 40
+        && d.country is string && d.country.size() >= 2 && d.country.size() <= 80
+        && d.passwordHash is string && d.passwordHash.size() >= 16 && d.passwordHash.size() <= 256
+        && d.serverCode is string && d.serverCode.size() >= 6 && d.serverCode.size() <= 32
+        && d.serverIp is string && d.serverIp.size() >= 3 && d.serverIp.size() <= 120
+        && d.status in ['active', 'banned']
+        && d.banReason is string && d.banReason.size() <= 1000
+        && (!('bannedBy' in d) || (d.bannedBy is string && d.bannedBy.size() <= 80))
+        && d.approvedBy is string && d.approvedBy.size() >= 1 && d.approvedBy.size() <= 80
+        && d.createdAt is timestamp
+        && d.updatedAt is timestamp;
+    }
+
+    function isValidUsersByUid(d) {
+      return d.keys().hasAll(['userId', 'status', 'updatedAt'])
+        && d.keys().hasOnly(['userId', 'status', 'updatedAt'])
+        && isValidId(d.userId)
+        && d.status in ['active', 'banned']
+        && d.updatedAt is timestamp;
+    }
+
+    function isValidAdminRole(r) {
+      return r in [
+        'Super Admin',
+        'Guild Master Admin Supervisor',
+        'Guild Master Admin',
+        'HR Supervisor Admin',
+        'HR Admin',
+        'HR Admin Supervisor',
+        'Reception Admin'
+      ];
+    }
+
+    function isValidAdminAccount(d) {
+      return d.keys().hasAll(['adminId', 'username', 'email', 'emailLower', 'authUid', 'role', 'slotIndex', 'passwordHash', 'active', 'createdBy', 'createdAt', 'updatedAt'])
+        && d.keys().hasOnly(['adminId', 'username', 'email', 'emailLower', 'authUid', 'role', 'slotIndex', 'passwordHash', 'active', 'createdBy', 'createdAt', 'updatedAt'])
+        && isValidId(d.adminId) && d.adminId.size() >= 2 && d.adminId.size() <= 40
+        && d.username is string && d.username.size() >= 2 && d.username.size() <= 50
+        && d.email is string && d.email.size() >= 5 && d.email.size() <= 150
+        && d.emailLower is string && d.emailLower.size() >= 5 && d.emailLower.size() <= 150
+        && d.authUid is string && d.authUid.size() <= 128
+        && isValidAdminRole(d.role)
+        && d.slotIndex is number && d.slotIndex >= 0 && d.slotIndex <= 100
+        && d.passwordHash is string && d.passwordHash.size() >= 16 && d.passwordHash.size() <= 256
+        && d.active is bool
+        && d.createdBy is string && d.createdBy.size() >= 1 && d.createdBy.size() <= 80
+        && d.createdAt is timestamp
+        && d.updatedAt is timestamp;
+    }
+
+    function isValidAdminUidLookup(d) {
+      return d.keys().hasAll(['adminId', 'username', 'role', 'active', 'updatedAt'])
+        && d.keys().hasOnly(['adminId', 'username', 'role', 'active', 'updatedAt'])
+        && d.adminId is string && d.adminId.size() >= 2 && d.adminId.size() <= 40
+        && d.username is string && d.username.size() >= 2 && d.username.size() <= 50
+        && isValidAdminRole(d.role)
+        && d.active is bool
+        && d.updatedAt is timestamp;
+    }
+
+    function isValidAdminSlot(d) {
+      return d.keys().hasAll(['role', 'slotIndex', 'adminId', 'assignedAt'])
+        && d.keys().hasOnly(['role', 'slotIndex', 'adminId', 'assignedAt'])
+        && (
+          (d.role == 'Super Admin' && d.slotIndex is number && d.slotIndex >= 1 && d.slotIndex <= 2) ||
+          (d.role == 'Guild Master Admin Supervisor' && d.slotIndex is number && d.slotIndex >= 1 && d.slotIndex <= 3)
+        )
+        && d.adminId is string && d.adminId.size() >= 2 && d.adminId.size() <= 40
+        && d.assignedAt is timestamp;
+    }
+
+    function isValidNewsPost(d) {
+      return d.keys().hasAll(['title', 'category', 'summary', 'content', 'imageUrl', 'authorName', 'authorRole', 'authorUid', 'flaggedForDeletion', 'flaggedBy', 'flagReason', 'createdAt', 'updatedAt'])
+        && d.keys().hasOnly(['title', 'category', 'summary', 'content', 'imageUrl', 'authorName', 'authorRole', 'authorUid', 'flaggedForDeletion', 'flaggedBy', 'flagReason', 'createdAt', 'updatedAt'])
+        && d.title is string && d.title.size() >= 3 && d.title.size() <= 120
+        && d.category in ['Patch Notes', 'Announcement', 'Event', 'Maintenance']
+        && d.summary is string && d.summary.size() >= 10 && d.summary.size() <= 300
+        && d.content is string && d.content.size() >= 10 && d.content.size() <= 8000
+        && d.imageUrl is string && d.imageUrl.size() <= 500
+        && d.authorName is string && d.authorName.size() >= 2 && d.authorName.size() <= 60
+        && d.authorRole is string && d.authorRole.size() >= 2 && d.authorRole.size() <= 60
+        && d.authorUid is string && d.authorUid.size() >= 1 && d.authorUid.size() <= 128
+        && d.flaggedForDeletion is bool
+        && d.flaggedBy is string && d.flaggedBy.size() <= 80
+        && d.flagReason is string && d.flagReason.size() <= 500
+        && d.createdAt is timestamp
+        && d.updatedAt is timestamp;
+    }
+
+    function isValidCommunityPost(d) {
+      return d.keys().hasAll(['authorUid', 'authorName', 'authorIgn', 'authorBadge', 'title', 'caption', 'imageUrl', 'storagePath', 'likesCount', 'commentsCount', 'createdAt', 'updatedAt'])
+        && d.keys().hasOnly(['authorUid', 'authorName', 'authorIgn', 'authorBadge', 'title', 'caption', 'imageUrl', 'storagePath', 'likesCount', 'commentsCount', 'createdAt', 'updatedAt'])
+        && d.authorUid is string && d.authorUid.size() >= 1 && d.authorUid.size() <= 128
+        && d.authorName is string && d.authorName.size() >= 2 && d.authorName.size() <= 60
+        && d.authorIgn is string && d.authorIgn.size() >= 2 && d.authorIgn.size() <= 32
+        && d.authorBadge in ['Member', 'Admin Team']
+        && d.title is string && d.title.size() >= 3 && d.title.size() <= 120
+        && d.caption is string && d.caption.size() >= 1 && d.caption.size() <= 1000
+        && d.imageUrl is string && d.imageUrl.size() >= 1 && d.imageUrl.size() <= 1000
+        && d.storagePath is string && d.storagePath.size() <= 300
+        && d.likesCount is number && d.likesCount >= 0 && d.likesCount <= 1000000
+        && d.commentsCount is number && d.commentsCount >= 0 && d.commentsCount <= 1000000
+        && d.createdAt is timestamp
+        && d.updatedAt is timestamp;
+    }
+
+    function isValidPostLike(d) {
+      return d.keys().hasAll(['uid', 'createdAt'])
+        && d.keys().hasOnly(['uid', 'createdAt'])
+        && d.uid is string && d.uid == request.auth.uid
+        && d.createdAt is timestamp;
+    }
+
+    function isValidPostComment(d) {
+      return d.keys().hasAll(['authorUid', 'authorName', 'authorBadge', 'text', 'createdAt'])
+        && d.keys().hasOnly(['authorUid', 'authorName', 'authorBadge', 'text', 'createdAt'])
+        && d.authorUid is string && d.authorUid == request.auth.uid
+        && d.authorName is string && d.authorName.size() >= 2 && d.authorName.size() <= 60
+        && d.authorBadge in ['Member', 'Admin Team']
+        && d.text is string && d.text.size() >= 1 && d.text.size() <= 800
+        && d.createdAt is timestamp;
+    }
+
+    function isValidReport(d) {
+      return d.keys().hasAll(['postId', 'postTitle', 'postAuthorName', 'postImageUrl', 'postStoragePath', 'reporterUid', 'reporterName', 'reason', 'status', 'resolvedBy', 'createdAt', 'updatedAt'])
+        && d.keys().hasOnly(['postId', 'postTitle', 'postAuthorName', 'postImageUrl', 'postStoragePath', 'reporterUid', 'reporterName', 'reason', 'status', 'resolvedBy', 'createdAt', 'updatedAt'])
+        && isValidId(d.postId)
+        && d.postTitle is string && d.postTitle.size() >= 1 && d.postTitle.size() <= 120
+        && d.postAuthorName is string && d.postAuthorName.size() >= 1 && d.postAuthorName.size() <= 60
+        && d.postImageUrl is string && d.postImageUrl.size() <= 1000
+        && d.postStoragePath is string && d.postStoragePath.size() <= 300
+        && d.reporterUid is string && d.reporterUid.size() >= 1 && d.reporterUid.size() <= 128
+        && d.reporterName is string && d.reporterName.size() >= 1 && d.reporterName.size() <= 60
+        && d.reason is string && d.reason.size() >= 5 && d.reason.size() <= 500
+        && d.status in ['open', 'deleted', 'dismissed']
+        && d.resolvedBy is string && d.resolvedBy.size() <= 80
+        && d.createdAt is timestamp
+        && d.updatedAt is timestamp;
+    }
+
+    function isValidAdminApp(d) {
+      return d.keys().hasAll([
+        'applicantUid', 'realFullName', 'languagesSpoken', 'fluentEnglish', 'age', 'country',
+        'professionalEmail', 'ign', 'primaryDevice', 'whyAdmin', 'education',
+        'desiredAdminUsername', 'desiredPasswordHash', 'moderationExperience',
+        'hoursPerWeek', 'scenarioResponse', 'status', 'assignedRole', 'reviewedBy', 'createdAt', 'updatedAt'
+      ])
+      && d.keys().hasOnly([
+        'applicantUid', 'realFullName', 'languagesSpoken', 'fluentEnglish', 'age', 'country',
+        'professionalEmail', 'ign', 'primaryDevice', 'whyAdmin', 'education',
+        'desiredAdminUsername', 'desiredPasswordHash', 'moderationExperience',
+        'hoursPerWeek', 'scenarioResponse', 'status', 'assignedRole', 'reviewedBy', 'createdAt', 'updatedAt'
+      ])
+      && d.applicantUid is string && d.applicantUid.size() >= 1 && d.applicantUid.size() <= 128
+      && d.realFullName is string && d.realFullName.size() >= 2 && d.realFullName.size() <= 100
+      && d.languagesSpoken is string && d.languagesSpoken.size() >= 2 && d.languagesSpoken.size() <= 200
+      && d.fluentEnglish is bool
+      && d.age is number && d.age >= 13 && d.age <= 120
+      && d.country is string && d.country.size() >= 2 && d.country.size() <= 80
+      && d.professionalEmail is string && d.professionalEmail.size() >= 5 && d.professionalEmail.size() <= 150
+      && d.ign is string && d.ign.size() >= 3 && d.ign.size() <= 32
+      && d.primaryDevice in ['PC', 'Mobile', 'Console']
+      && d.whyAdmin is string && d.whyAdmin.size() >= 20 && d.whyAdmin.size() <= 3000
+      && d.education is string && d.education.size() >= 2 && d.education.size() <= 200
+      && isValidId(d.desiredAdminUsername) && d.desiredAdminUsername.size() >= 3 && d.desiredAdminUsername.size() <= 40
+      && d.desiredPasswordHash is string && d.desiredPasswordHash.size() >= 16 && d.desiredPasswordHash.size() <= 256
+      && d.moderationExperience is string && d.moderationExperience.size() >= 5 && d.moderationExperience.size() <= 2000
+      && d.hoursPerWeek is string && d.hoursPerWeek.size() >= 1 && d.hoursPerWeek.size() <= 50
+      && d.scenarioResponse is string && d.scenarioResponse.size() >= 20 && d.scenarioResponse.size() <= 3000
+      && d.status in ['pending', 'approved', 'rejected']
+      && d.assignedRole is string && d.assignedRole.size() <= 60
+      && d.reviewedBy is string && d.reviewedBy.size() <= 80
+      && d.createdAt is timestamp
+      && d.updatedAt is timestamp;
+    }
+
+    function isValidBanRequest(d) {
+      return d.keys().hasAll(['targetUserId', 'targetIgn', 'targetOcName', 'reason', 'requestedByUid', 'requestedByName', 'requestedByRole', 'status', 'reviewedBy', 'createdAt', 'updatedAt'])
+        && d.keys().hasOnly(['targetUserId', 'targetIgn', 'targetOcName', 'reason', 'requestedByUid', 'requestedByName', 'requestedByRole', 'status', 'reviewedBy', 'createdAt', 'updatedAt'])
+        && isValidId(d.targetUserId)
+        && d.targetIgn is string && d.targetIgn.size() >= 2 && d.targetIgn.size() <= 32
+        && d.targetOcName is string && d.targetOcName.size() >= 2 && d.targetOcName.size() <= 50
+        && d.reason is string && d.reason.size() >= 15 && d.reason.size() <= 1000
+        && d.requestedByUid is string && d.requestedByUid.size() >= 1 && d.requestedByUid.size() <= 128
+        && d.requestedByName is string && d.requestedByName.size() >= 2 && d.requestedByName.size() <= 60
+        && d.requestedByRole is string && d.requestedByRole.size() >= 2 && d.requestedByRole.size() <= 60
+        && d.status in ['pending', 'approved', 'rejected']
+        && d.reviewedBy is string && d.reviewedBy.size() <= 80
+        && d.createdAt is timestamp
+        && d.updatedAt is timestamp;
+    }
+
+    function isValidPromotionRequest(d) {
+      return d.keys().hasAll(['staffUid', 'staffAdminId', 'staffUsername', 'currentRole', 'requestedRole', 'justification', 'status', 'reviewedBy', 'createdAt', 'updatedAt'])
+        && d.keys().hasOnly(['staffUid', 'staffAdminId', 'staffUsername', 'currentRole', 'requestedRole', 'justification', 'status', 'reviewedBy', 'createdAt', 'updatedAt'])
+        && d.staffUid is string && d.staffUid.size() >= 1 && d.staffUid.size() <= 128
+        && d.staffAdminId is string && d.staffAdminId.size() >= 2 && d.staffAdminId.size() <= 40
+        && d.staffUsername is string && d.staffUsername.size() >= 2 && d.staffUsername.size() <= 50
+        && d.currentRole is string && d.currentRole.size() >= 2 && d.currentRole.size() <= 60
+        && d.requestedRole is string && d.requestedRole.size() >= 2 && d.requestedRole.size() <= 60
+        && d.justification is string && d.justification.size() >= 20 && d.justification.size() <= 2000
+        && d.status in ['pending', 'approved', 'rejected']
+        && d.reviewedBy is string && d.reviewedBy.size() <= 80
+        && d.createdAt is timestamp
+        && d.updatedAt is timestamp;
+    }
+
+    function isValidSupportThread(d) {
+      return d.keys().hasAll(['playerUid', 'playerName', 'playerIgn', 'lastMessage', 'unreadByAdmin', 'createdAt', 'updatedAt'])
+        && d.keys().hasOnly(['playerUid', 'playerName', 'playerIgn', 'lastMessage', 'unreadByAdmin', 'createdAt', 'updatedAt'])
+        && d.playerUid is string && d.playerUid.size() >= 1 && d.playerUid.size() <= 128
+        && d.playerName is string && d.playerName.size() >= 1 && d.playerName.size() <= 60
+        && d.playerIgn is string && d.playerIgn.size() >= 1 && d.playerIgn.size() <= 32
+        && d.lastMessage is string && d.lastMessage.size() <= 300
+        && d.unreadByAdmin is bool
+        && d.createdAt is timestamp
+        && d.updatedAt is timestamp;
+    }
+
+    function isValidSupportMessage(d) {
+      return d.keys().hasAll(['senderUid', 'senderName', 'senderType', 'text', 'createdAt'])
+        && d.keys().hasOnly(['senderUid', 'senderName', 'senderType', 'text', 'createdAt'])
+        && d.senderUid is string && d.senderUid == request.auth.uid
+        && d.senderName is string && d.senderName.size() >= 1 && d.senderName.size() <= 80
+        && d.senderType in ['player', 'admin']
+        && d.text is string && d.text.size() >= 1 && d.text.size() <= 1500
+        && d.createdAt is timestamp;
+    }
+
+    function isValidAuditLog(d) {
+      return d.keys().hasAll(['actorUid', 'actorName', 'actorRole', 'action', 'target', 'details', 'createdAt'])
+        && d.keys().hasOnly(['actorUid', 'actorName', 'actorRole', 'action', 'target', 'details', 'createdAt'])
+        && d.actorUid is string && d.actorUid == request.auth.uid
+        && d.actorName is string && d.actorName.size() >= 1 && d.actorName.size() <= 80
+        && d.actorRole is string && d.actorRole.size() >= 1 && d.actorRole.size() <= 60
+        && d.action is string && d.action.size() >= 2 && d.action.size() <= 100
+        && d.target is string && d.target.size() >= 1 && d.target.size() <= 150
+        && d.details is string && d.details.size() >= 1 && d.details.size() <= 1000
+        && d.createdAt is timestamp;
+    }
+
+    // 1. Server Config
+    match /server_config/public {
+      allow get: if true;
+      allow create: if isSuperAdmin()
+        && isValidServerConfigPublic(incoming())
+        && incoming().updatedAt == request.time;
+      allow update: if isValidServerConfigPublic(incoming())
+        && incoming().updatedAt == request.time
+        && (
+          isSuperAdmin() ||
+          (
+            (isGuildMasterSupervisor() || isGuildMaster() || isHRAdminSupervisor()) &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['recruitmentOpen', 'onlinePlayers', 'serverOnline', 'motd', 'updatedAt', 'updatedBy'])
+          )
+        );
+      allow delete: if false;
+    }
+
+    match /server_config/private {
+      allow get: if isActiveMemberOrAdmin();
+      allow create, update: if isSuperAdmin()
+        && isValidServerConfigPrivate(incoming())
+        && incoming().updatedAt == request.time;
+      allow delete: if false;
+    }
+
+    // 2. Pending Users (Signup Queue)
+    match /pending_users/{pendingId} {
+      allow get: if isValidId(pendingId) && isActiveAdmin();
+      allow list: if isActiveAdmin();
+      allow create: if isValidId(pendingId)
+        && isValidPendingUser(incoming())
+        && incoming().status == 'pending'
+        && !('reviewedBy' in incoming())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(pendingId)
+        && canApprovePlayers()
+        && isValidPendingUser(incoming())
+        && existing().status == 'pending'
+        && incoming().status in ['approved', 'rejected']
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'reviewedBy', 'updatedAt']);
+      allow delete: if isValidId(pendingId) && canApprovePlayers();
+    }
+
+    // 3. Approved Users (PII & Server Code isolated)
+    match /users/{userId} {
+      allow get: if isValidId(userId) && isSignedIn() && (
+        isActiveAdmin() ||
+        userId == request.auth.uid ||
+        existing().authUid == request.auth.uid ||
+        (isVerifiedUser() && existing().emailLower == request.auth.token.email.lower())
+      );
+      allow list: if isSignedIn() && (
+        isActiveAdmin() ||
+        resource.data.authUid == request.auth.uid ||
+        (isVerifiedUser() && resource.data.emailLower == request.auth.token.email.lower())
+      );
+      allow create: if isValidId(userId)
+        && canApprovePlayers()
+        && isValidUserProfile(incoming())
+        && incoming().status == 'active'
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(userId)
+        && isSignedIn()
+        && isValidUserProfile(incoming())
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          // Link Firebase Auth UID on first player login
+          (
+            isVerifiedUser()
+            && existing().emailLower == request.auth.token.email.lower()
+            && incoming().authUid == request.auth.uid
+            && incoming().diff(existing()).affectedKeys().hasOnly(['authUid', 'updatedAt'])
+          ) ||
+          // Direct Ban / Unban by Guild Master+, or HR Supervisor approving a ban
+          (
+            (canBanDirectly() || isHRSupervisor())
+            && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'banReason', 'bannedBy', 'updatedAt'])
+          ) ||
+          // Super Admin full profile management
+          isSuperAdmin()
+        );
+      allow delete: if isValidId(userId) && isSuperAdmin();
+    }
+
+    match /users_by_uid/{uid} {
+      allow get: if isValidId(uid) && isSignedIn() && (uid == request.auth.uid || isActiveAdmin());
+      allow list: if isActiveAdmin();
+      allow create: if isValidId(uid)
+        && isSignedIn()
+        && isValidUsersByUid(incoming())
+        && incoming().updatedAt == request.time
+        && (
+          canApprovePlayers() ||
+          (
+            uid == request.auth.uid
+            && isVerifiedUser()
+            && exists(/databases/$(database)/documents/users/$(incoming().userId))
+            && get(/databases/$(database)/documents/users/$(incoming().userId)).data.emailLower == request.auth.token.email.lower()
+            && incoming().status == get(/databases/$(database)/documents/users/$(incoming().userId)).data.status
+          )
+        );
+      allow update: if isValidId(uid)
+        && isSignedIn()
+        && isValidUsersByUid(incoming())
+        && incoming().userId == existing().userId
+        && incoming().updatedAt == request.time
+        && (isSuperAdmin() || canBanDirectly() || isHRSupervisor());
+      allow delete: if isValidId(uid) && isSuperAdmin();
+    }
+
+    // 4. Staff Accounts & Lookups & Slot Reservations
+    match /admins/{adminId} {
+      allow get: if isValidId(adminId) && (isActiveAdmin() || (isVerifiedUser() && existing().emailLower == request.auth.token.email.lower()));
+      allow list: if isActiveAdmin() || (isVerifiedUser() && resource.data.emailLower == request.auth.token.email.lower());
+      allow create: if isValidId(adminId)
+        && isValidAdminAccount(incoming())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && (
+          isSuperAdmin() ||
+          (
+            (isHRAdminSupervisor() || isHRSupervisor())
+            && incoming().role in ['Guild Master Admin', 'HR Supervisor Admin', 'HR Admin', 'HR Admin Supervisor', 'Reception Admin']
+          )
+        );
+      allow update: if isValidId(adminId)
+        && isValidAdminAccount(incoming())
+        && incoming().adminId == existing().adminId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          isSuperAdmin() ||
+          (
+            isVerifiedUser()
+            && existing().emailLower == request.auth.token.email.lower()
+            && incoming().authUid == request.auth.uid
+            && incoming().diff(existing()).affectedKeys().hasOnly(['authUid', 'updatedAt'])
+          ) ||
+          (
+            (isHRAdminSupervisor() || isHRSupervisor())
+            && existing().role != 'Super Admin'
+            && existing().role != 'Guild Master Admin Supervisor'
+            && incoming().role in ['Guild Master Admin', 'HR Supervisor Admin', 'HR Admin', 'HR Admin Supervisor', 'Reception Admin']
+            && incoming().diff(existing()).affectedKeys().hasOnly(['role', 'active', 'updatedAt'])
+          )
+        );
+      allow delete: if isValidId(adminId) && isSuperAdmin() && adminId != 'rahin';
+    }
+
+    match /admins_by_uid/{uid} {
+      allow get: if isValidId(uid) && isSignedIn() && (uid == request.auth.uid || isActiveAdmin());
+      allow list: if isActiveAdmin();
+      allow create, update: if isValidId(uid)
+        && isValidAdminUidLookup(incoming())
+        && incoming().updatedAt == request.time
+        && (
+          isSuperAdmin() ||
+          isHRAdminSupervisor() ||
+          isHRSupervisor() ||
+          (isBootstrappedSuperAdmin() && uid == request.auth.uid)
+        );
+      allow delete: if isValidId(uid) && isSuperAdmin();
+    }
+
+    match /admin_slots/{slotId} {
+      allow get, list: if isActiveAdmin();
+      allow create, update: if isValidId(slotId)
+        && isValidAdminSlot(incoming())
+        && incoming().assignedAt == request.time
+        && (
+          (isSuperAdmin() && slotId in ['super_admin_1', 'super_admin_2', 'gms_1', 'gms_2', 'gms_3']) ||
+          (isHRAdminSupervisor() && slotId in ['gms_1', 'gms_2', 'gms_3'] && incoming().role == 'Guild Master Admin Supervisor')
+        );
+      allow delete: if isValidId(slotId) && isSuperAdmin() && slotId != 'super_admin_1';
+    }
+
+    // 5. News & Announcements
+    match /news/{newsId} {
+      allow get, list: if true;
+      allow create: if isValidId(newsId)
+        && (isSuperAdmin() || isGuildMasterSupervisor() || isGuildMaster())
+        && isValidNewsPost(incoming())
+        && incoming().authorUid == request.auth.uid
+        && incoming().flaggedForDeletion == false
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(newsId)
+        && isValidNewsPost(incoming())
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          isSuperAdmin() ||
+          isGuildMasterSupervisor() ||
+          (
+            isGuildMaster() &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['title', 'category', 'summary', 'content', 'imageUrl', 'flaggedForDeletion', 'flaggedBy', 'flagReason', 'updatedAt'])
+          )
+        );
+      // Guild Master Admin CANNOT delete news directly!
+      allow delete: if isValidId(newsId) && (isSuperAdmin() || isGuildMasterSupervisor());
+    }
+
+    // 6. Community Posts, Likes, Comments
+    match /community_posts/{postId} {
+      allow get, list: if true;
+      allow create: if isValidId(postId)
+        && isActiveMemberOrAdmin()
+        && isValidCommunityPost(incoming())
+        && incoming().authorUid == request.auth.uid
+        && incoming().likesCount == 0
+        && incoming().commentsCount == 0
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(postId)
+        && isActiveMemberOrAdmin()
+        && isValidCommunityPost(incoming())
+        && incoming().authorUid == existing().authorUid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          canModeratePosts() ||
+          (
+            existing().authorUid == request.auth.uid &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['title', 'caption', 'updatedAt'])
+          ) ||
+          (
+            incoming().diff(existing()).affectedKeys().hasOnly(['likesCount', 'updatedAt']) &&
+            (
+              (incoming().likesCount == existing().likesCount + 1
+                && !exists(/databases/$(database)/documents/community_posts/$(postId)/likes/$(request.auth.uid))
+                && existsAfter(/databases/$(database)/documents/community_posts/$(postId)/likes/$(request.auth.uid))) ||
+              (incoming().likesCount == existing().likesCount - 1
+                && exists(/databases/$(database)/documents/community_posts/$(postId)/likes/$(request.auth.uid))
+                && !existsAfter(/databases/$(database)/documents/community_posts/$(postId)/likes/$(request.auth.uid)))
+            )
+          ) ||
+          (
+            incoming().diff(existing()).affectedKeys().hasOnly(['commentsCount', 'updatedAt']) &&
+            incoming().commentsCount == existing().commentsCount + 1
+          )
+        );
+      allow delete: if isValidId(postId) && isSignedIn() && (
+        canModeratePosts() || existing().authorUid == request.auth.uid
+      );
+
+      match /likes/{userId} {
+        allow get, list: if true;
+        allow create: if isValidId(userId)
+          && isActiveMemberOrAdmin()
+          && userId == request.auth.uid
+          && isValidPostLike(incoming())
+          && incoming().createdAt == request.time
+          && exists(/databases/$(database)/documents/community_posts/$(postId));
+        allow update: if false;
+        allow delete: if isValidId(userId) && isSignedIn() && userId == request.auth.uid;
+      }
+
+      match /comments/{commentId} {
+        allow get, list: if true;
+        allow create: if isValidId(commentId)
+          && isActiveMemberOrAdmin()
+          && isValidPostComment(incoming())
+          && incoming().createdAt == request.time
+          && exists(/databases/$(database)/documents/community_posts/$(postId));
+        allow update: if false;
+        allow delete: if isValidId(commentId) && isSignedIn() && (
+          canModeratePosts() || existing().authorUid == request.auth.uid
+        );
+      }
+    }
+
+    // 7. Post Reports Queue
+    match /reports/{reportId} {
+      allow get, list: if canModeratePosts() || isHRSupervisor();
+      allow create: if isValidId(reportId)
+        && isActiveMemberOrAdmin()
+        && isValidReport(incoming())
+        && incoming().reporterUid == request.auth.uid
+        && incoming().status == 'open'
+        && incoming().resolvedBy == ''
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && exists(/databases/$(database)/documents/community_posts/$(incoming().postId));
+      allow update: if isValidId(reportId)
+        && canModeratePosts()
+        && isValidReport(incoming())
+        && existing().status == 'open'
+        && incoming().status in ['deleted', 'dismissed']
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'resolvedBy', 'updatedAt']);
+      allow delete: if isValidId(reportId) && isSuperAdmin();
+    }
+
+    // 8. Admin Applications ("Join as Admin on Server")
+    match /admin_applications/{appId} {
+      allow get: if isValidId(appId) && isSignedIn() && (
+        existing().applicantUid == request.auth.uid ||
+        isSuperAdmin() || isHRAdminSupervisor() || isHRSupervisor() || isGuildMasterSupervisor() || isGuildMaster()
+      );
+      allow list: if isSignedIn() && (
+        resource.data.applicantUid == request.auth.uid ||
+        isSuperAdmin() || isHRAdminSupervisor() || isHRSupervisor() || isGuildMasterSupervisor() || isGuildMaster()
+      );
+      allow create: if isValidId(appId)
+        && isActiveMember()
+        && get(/databases/$(database)/documents/server_config/public).data.recruitmentOpen == true
+        && isValidAdminApp(incoming())
+        && incoming().applicantUid == request.auth.uid
+        && incoming().fluentEnglish == true
+        && incoming().status == 'pending'
+        && incoming().assignedRole == ''
+        && incoming().reviewedBy == ''
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(appId)
+        && (isSuperAdmin() || isHRAdminSupervisor())
+        && isValidAdminApp(incoming())
+        && existing().status == 'pending'
+        && incoming().status in ['approved', 'rejected']
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'assignedRole', 'reviewedBy', 'updatedAt']);
+      allow delete: if isValidId(appId) && isSuperAdmin();
+    }
+
+    // 9. Ban Approval Queue (HR Admin -> HR Supervisor Admin)
+    match /ban_requests/{banId} {
+      allow get, list: if isSuperAdmin() || isGuildMasterSupervisor() || isGuildMaster() || isHRSupervisor() || isHRAdmin();
+      allow create: if isValidId(banId)
+        && (isHRAdmin() || isHRSupervisor() || canBanDirectly())
+        && isValidBanRequest(incoming())
+        && incoming().requestedByUid == request.auth.uid
+        && incoming().status == 'pending'
+        && incoming().reviewedBy == ''
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(banId)
+        && (isSuperAdmin() || isHRSupervisor())
+        && isValidBanRequest(incoming())
+        && existing().status == 'pending'
+        && incoming().status in ['approved', 'rejected']
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'reviewedBy', 'updatedAt']);
+      allow delete: if isValidId(banId) && isSuperAdmin();
+    }
+
+    // 10. Staff Promotion Requests (Reception Admin -> Senior Staff)
+    match /promotion_requests/{promoId} {
+      allow get: if isValidId(promoId) && isSignedIn() && (
+        existing().staffUid == request.auth.uid ||
+        isSuperAdmin() || isHRAdminSupervisor() || isHRSupervisor() || isGuildMasterSupervisor()
+      );
+      allow list: if isSignedIn() && (
+        resource.data.staffUid == request.auth.uid ||
+        isSuperAdmin() || isHRAdminSupervisor() || isHRSupervisor() || isGuildMasterSupervisor()
+      );
+      allow create: if isValidId(promoId)
+        && isActiveAdmin()
+        && isValidPromotionRequest(incoming())
+        && incoming().staffUid == request.auth.uid
+        && incoming().status == 'pending'
+        && incoming().reviewedBy == ''
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(promoId)
+        && (isSuperAdmin() || isHRAdminSupervisor() || isHRSupervisor())
+        && isValidPromotionRequest(incoming())
+        && existing().status == 'pending'
+        && incoming().status in ['approved', 'rejected']
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'reviewedBy', 'updatedAt']);
+      allow delete: if isValidId(promoId) && isSuperAdmin();
+    }
+
+    // 11. Live Admin-Player Support Chat
+    match /support_threads/{threadId} {
+      allow get: if isValidId(threadId) && isSignedIn() && (
+        isActiveAdmin() || existing().playerUid == request.auth.uid || threadId == request.auth.uid
+      );
+      allow list: if isSignedIn() && (
+        isActiveAdmin() || resource.data.playerUid == request.auth.uid
+      );
+      allow create: if isValidId(threadId)
+        && isActiveMemberOrAdmin()
+        && isValidSupportThread(incoming())
+        && (incoming().playerUid == request.auth.uid || isActiveAdmin())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(threadId)
+        && isActiveMemberOrAdmin()
+        && isValidSupportThread(incoming())
+        && incoming().playerUid == existing().playerUid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (isActiveAdmin() || existing().playerUid == request.auth.uid);
+      allow delete: if isValidId(threadId) && isSuperAdmin();
+
+      match /messages/{msgId} {
+        allow get: if isValidId(msgId) && isSignedIn() && (
+          isActiveAdmin() ||
+          get(/databases/$(database)/documents/support_threads/$(threadId)).data.playerUid == request.auth.uid
+        );
+        allow list: if isSignedIn() && (
+          isActiveAdmin() ||
+          get(/databases/$(database)/documents/support_threads/$(threadId)).data.playerUid == request.auth.uid
+        );
+        allow create: if isValidId(msgId)
+          && isActiveMemberOrAdmin()
+          && isValidSupportMessage(incoming())
+          && incoming().createdAt == request.time
+          && (
+            (isActiveAdmin() && incoming().senderType == 'admin') ||
+            (get(/databases/$(database)/documents/support_threads/$(threadId)).data.playerUid == request.auth.uid && incoming().senderType == 'player')
+          );
+        allow update, delete: if false;
+      }
+    }
+
+    // 12. Immutable Internal Staff Audit Log
+    match /audit_logs/{logId} {
+      allow get, list: if isActiveAdmin();
+      allow create: if isValidId(logId)
+        && isActiveAdmin()
+        && isValidAuditLog(incoming())
+        && incoming().createdAt == request.time;
+      allow update, delete: if false;
+    }
+  }
+}

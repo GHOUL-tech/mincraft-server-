@@ -1,0 +1,97 @@
+@import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+
+@theme {
+  --font-pixel: "Silkscreen", monospace;
+  --font-sans: "DM Sans", system-ui, -apple-system, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, monospace;
+}
+
+@layer base {
+  html {
+    font-family: var(--font-sans);
+    background-color: #121212;
+    color: #ECEFF1;
+    scroll-behavior: smooth;
+  }
+
+  h1, h2, .font-voxel {
+    font-family: var(--font-pixel);
+    letter-spacing: -0.02em;
+  }
+}
+
+/* Minecraft-inspired crisp obsidian bevel panels */
+.voxel-panel {
+  background-color: #1A1D20;
+  border: 2px solid #2B3036;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.05), 0 8px 24px rgba(0, 0, 0, 0.45);
+}
+
+.voxel-panel-elevated {
+  background-color: #202428;
+  border: 2px solid #323840;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.06), 0 12px 32px rgba(0, 0, 0, 0.55);
+}
+
+.voxel-btn-emerald {
+  background-color: #38B000;
+  color: #091404;
+  border: 2px solid #52D119;
+  box-shadow: inset 0 -3px 0 #267700;
+  transition: transform 140ms cubic-bezier(0.16, 1, 0.3, 1), background-color 140ms ease;
+}
+
+.voxel-btn-emerald:hover:not(:disabled) {
+  background-color: #42C705;
+  transform: translateY(-1px);
+}
+
+.voxel-btn-emerald:active:not(:disabled) {
+  transform: translateY(1px);
+  box-shadow: inset 0 -1px 0 #267700;
+}
+
+.voxel-btn-gold {
+  background-color: #FFB703;
+  color: #1A1200;
+  border: 2px solid #FFD15C;
+  box-shadow: inset 0 -3px 0 #C48A00;
+  transition: transform 140ms cubic-bezier(0.16, 1, 0.3, 1), background-color 140ms ease;
+}
+
+.voxel-btn-gold:hover:not(:disabled) {
+  background-color: #FFC32B;
+  transform: translateY(-1px);
+}
+
+.voxel-btn-slate {
+  background-color: #252A2F;
+  color: #ECEFF1;
+  border: 2px solid #3A4149;
+  box-shadow: inset 0 -3px 0 #16191C;
+  transition: transform 140ms cubic-bezier(0.16, 1, 0.3, 1), background-color 140ms ease;
+}
+
+.voxel-btn-slate:hover:not(:disabled) {
+  background-color: #2E343B;
+}
+
+.voxel-input {
+  background-color: #121417;
+  border: 2px solid #2D333A;
+  color: #F3F6F8;
+  transition: border-color 150ms ease;
+}
+
+.voxel-input:focus {
+  outline: none;
+  border-color: #38B000;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    transition-duration: 0.01ms !important;
+  }
+}
