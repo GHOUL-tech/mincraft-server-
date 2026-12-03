@@ -292,7 +292,24 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       }
     );
 
+    const pollPublicId = setInterval(() => {
+      if (typeof document === 'undefined' || document.visibilityState === 'visible') {
+        void refreshPublicData();
+      }
+    }, 6000);
+
+    const handleVisibilityOrFocus = () => {
+      if (typeof document === 'undefined' || document.visibilityState === 'visible') {
+        void refreshPublicData();
+      }
+    };
+    window.addEventListener('focus', handleVisibilityOrFocus);
+    document.addEventListener('visibilitychange', handleVisibilityOrFocus);
+
     return () => {
+      clearInterval(pollPublicId);
+      window.removeEventListener('focus', handleVisibilityOrFocus);
+      document.removeEventListener('visibilitychange', handleVisibilityOrFocus);
       unsubConfig();
       unsubNews();
       unsubPosts();
@@ -435,6 +452,16 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       await loadProfilesForUser(auth.currentUser);
     }
   }, [authToken, isAdminSessionActive, loadProfilesForUser]);
+
+  useEffect(() => {
+    if (!authToken || isAdminSessionActive) return;
+    const pollProfileId = setInterval(() => {
+      if (typeof document === 'undefined' || document.visibilityState === 'visible') {
+        void refreshSessionProfiles();
+      }
+    }, 10000);
+    return () => clearInterval(pollProfileId);
+  }, [authToken, isAdminSessionActive, refreshSessionProfiles]);
 
   const hasMinRole = useCallback(
     (requiredRole: AdminRole) => {

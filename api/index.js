@@ -16,9 +16,24 @@ const UPLOADS_DIR = IS_SERVERLESS
   ? path.join(os.tmpdir(), 'the-lost-soles-uploads')
   : path.resolve(process.cwd(), 'uploads');
 
-const KV_URL = process.env.KV_REST_API_URL || process.env.UPSTASH_REDIS_REST_URL || '';
-const KV_TOKEN = process.env.KV_REST_API_TOKEN || process.env.UPSTASH_REDIS_REST_TOKEN || '';
+const KV_BASE = (
+  process.env.KV_REST_API_URL ||
+  process.env.UPSTASH_REDIS_REST_URL ||
+  process.env.REALM_SYNC_KV_URL ||
+  ''
+)
+  .trim()
+  .replace(/\/+$/, '');
+const KV_TOKEN = (
+  process.env.KV_REST_API_TOKEN ||
+  process.env.UPSTASH_REDIS_REST_TOKEN ||
+  process.env.REALM_SYNC_KV_TOKEN ||
+  ''
+).trim();
+const KV_ENABLED = Boolean(KV_BASE && KV_TOKEN);
 const KV_STATE_KEY = 'the_lost_soles:realm_state:v1';
+const KV_VERSION_KEY = 'the_lost_soles:realm_version:v1';
+const KV_IMG_PREFIX = 'the_lost_soles:img:';
 
 const SESSION_SECRET = process.env.SESSION_SECRET || crypto.randomBytes(32).toString('hex');
 const DEFAULT_SUPER_ADMIN_ID = (process.env.SUPER_ADMIN_ID || 'Rahin').trim();
@@ -38,6 +53,7 @@ const VALID_ROLES = [
 function createInitialState() {
   const now = Date.now();
   return {
+    stateVersion: 0,
     serverConfigPublic: {
       serverOnline: true,
       onlinePlayers: 24,
@@ -147,14 +163,28 @@ function ensureDirs() {
   }
 }
 
+function computeLocalDataVersion(s) {
+  const explicit = Number(s?.stateVersion || 0);
+  if (explicit > 0) return explicit;
+  const hasRealData =
+    (Array.isArray(s?.users) && s.users.length > 0) ||
+    (Array.isArray(s?.pendingUsers) && s.pendingUsers.length > 0) ||
+    (Array.isArray(s?.communityPosts) && s.communityPosts.length > 0) ||
+    (Array.isArray(s?.admins) && s.admins.length > 1) ||
+    (Array.isArray(s?.auditLogs) && s.auditLogs.length > 0);
+  return hasRealData ? Math.max(Number(s?.serverConfigPublic?.updatedAt || 0), Date.now()) : 0;
+}
+
 function mergeParsedState(parsed) {
   const initial = createInitialState();
-  return {
+  const merged = {
     ...initial,
     ...parsed,
     admins: Array.isArray(parsed?.admins) && parsed.admins.length > 0 ? parsed.admins : initial.admins,
     uploadedImages: parsed?.uploadedImages || {},
   };
+  merged.stateVersion = computeLocalDataVersion(merged);
+  return merged;
 }
 
 function loadStateFromDisk() {
@@ -174,52 +204,183 @@ function loadStateFromDisk() {
 
 let state = loadStateFromDisk();
 let kvHydrated = false;
-let kvHydratePromise = null;
+let localSyncedVersion = Number(state.stateVersion || 0);
+let kvSyncPromise = null;
+let kvWriteChain = Promise.resolve();
 
-async function hydrateFromKvIfConfigured() {
-  if (!KV_URL || !KV_TOKEN || kvHydrated) return;
-  if (!kvHydratePromise) {
-    kvHydratePromise = (async () => {
-      try {
-        const res = await fetch(`${KV_URL}/get/${encodeURIComponent(KV_STATE_KEY)}`, {
-          headers: { Authorization: `Bearer ${KV_TOKEN}` },
-        });
-        if (res.ok) {
-          const data = await res.json();
-          if (typeof data?.result === 'string' && data.result.length > 2) {
-            state = mergeParsedState(JSON.parse(data.result));
-          }
-        }
-      } catch {
-        // Non-blocking fallback
-      } finally {
-        kvHydrated = true;
-      }
-    })();
-  }
-  await kvHydratePromise;
+async function kvGet(key) {
+  if (!KV_ENABLED) return null;
+  const res = await fetch(`${KV_BASE}/get/${encodeURIComponent(key)}`, {
+    headers: { Authorization: `Bearer ${KV_TOKEN}` },
+    cache: 'no-store',
+  });
+  if (!res.ok) return null;
+  const data = await res.json();
+  return data?.result ?? null;
 }
 
-function saveState() {
-  ensureDirs();
-  const serialized = JSON.stringify(state, null, 2);
+async function kvPipeline(commands) {
+  if (!KV_ENABLED) return null;
+  const res = await fetch(`${KV_BASE}/pipeline`, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${KV_TOKEN}`,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify(commands),
+  });
+  if (!res.ok) {
+    throw new Error(`KV pipeline failed with status ${res.status}`);
+  }
+  return res.json();
+}
+
+function guessMimeFromFilename(filename) {
+  const lower = filename.toLowerCase();
+  if (lower.endsWith('.png')) return 'image/png';
+  if (lower.endsWith('.webp')) return 'image/webp';
+  return 'image/jpeg';
+}
+
+async function syncLocalUploadsToKv() {
+  if (!KV_ENABLED) return;
   try {
-    fs.writeFileSync(STATE_FILE, serialized, 'utf8');
+    if (!fs.existsSync(UPLOADS_DIR)) return;
+    const files = fs.readdirSync(UPLOADS_DIR);
+    for (const file of files) {
+      if (!/^[a-zA-Z0-9._-]+$/.test(file)) continue;
+      const safePath = path.resolve(UPLOADS_DIR, file);
+      if (!safePath.startsWith(UPLOADS_DIR + path.sep) || !fs.statSync(safePath).isFile()) continue;
+      const base64 = fs.readFileSync(safePath).toString('base64');
+      const mime = guessMimeFromFilename(file);
+      await kvPipeline([['SET', `${KV_IMG_PREFIX}${file}`, JSON.stringify({ mime, base64 })]]);
+    }
+  } catch {
+    // Non-blocking upload migration
+  }
+}
+
+function writeStateToDisk(targetState) {
+  ensureDirs();
+  try {
+    fs.writeFileSync(STATE_FILE, JSON.stringify(targetState, null, 2), 'utf8');
   } catch {
     // Ignore disk write failure in ephemeral memory-only environments
   }
-  if (KV_URL && KV_TOKEN) {
-    fetch(`${KV_URL}/set/${encodeURIComponent(KV_STATE_KEY)}`, {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${KV_TOKEN}`,
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify(serialized),
-    }).catch(() => {
-      // Non-blocking KV sync
-    });
+}
+
+async function syncStateFromKv() {
+  if (!KV_ENABLED) return;
+  if (kvSyncPromise) {
+    await kvSyncPromise;
+    return;
   }
+  kvSyncPromise = (async () => {
+    try {
+      const rawVer = await kvGet(KV_VERSION_KEY);
+      const remoteVersion = Number(rawVer || 0);
+      const currentLocalVer = Number(state.stateVersion || 0);
+
+      if (remoteVersion > localSyncedVersion || (!kvHydrated && remoteVersion > 0)) {
+        const rawState = await kvGet(KV_STATE_KEY);
+        if (typeof rawState === 'string' && rawState.length > 2) {
+          const parsed = mergeParsedState(JSON.parse(rawState));
+          parsed.stateVersion = Math.max(Number(parsed.stateVersion || 0), remoteVersion);
+          state = parsed;
+          localSyncedVersion = parsed.stateVersion;
+          writeStateToDisk(state);
+        }
+      } else if (!kvHydrated && remoteVersion === 0 && currentLocalVer > 0) {
+        // First time linking KV from an existing local dataset: seed KV & uploads automatically
+        await syncLocalUploadsToKv();
+        await saveState();
+      }
+      kvHydrated = true;
+    } catch {
+      // Fall back gracefully to current in-memory/disk state
+    } finally {
+      kvSyncPromise = null;
+    }
+  })();
+  await kvSyncPromise;
+}
+
+async function saveState() {
+  const nextVersion = Math.max(Date.now(), Number(state.stateVersion || 0) + 1);
+  state.stateVersion = nextVersion;
+  localSyncedVersion = nextVersion;
+  writeStateToDisk(state);
+
+  if (!KV_ENABLED) return;
+
+  const kvStatePayload = KV_ENABLED ? { ...state, uploadedImages: {} } : state;
+  const serialized = JSON.stringify(kvStatePayload);
+
+  kvWriteChain = kvWriteChain
+    .then(() =>
+      kvPipeline([
+        ['SET', KV_STATE_KEY, serialized],
+        ['SET', KV_VERSION_KEY, String(nextVersion)],
+      ])
+    )
+    .catch((err) => {
+      console.error('KV save error:', err);
+    });
+  await kvWriteChain;
+}
+
+async function saveUploadedImage(filename, mime, base64, buf) {
+  ensureDirs();
+  const safePath = path.resolve(UPLOADS_DIR, filename);
+  if (safePath.startsWith(UPLOADS_DIR + path.sep)) {
+    try {
+      fs.writeFileSync(safePath, buf);
+    } catch {
+      // Fallback gracefully in read-only runtimes
+    }
+  }
+  if (KV_ENABLED) {
+    try {
+      await kvPipeline([['SET', `${KV_IMG_PREFIX}${filename}`, JSON.stringify({ mime, base64 })]]);
+      return;
+    } catch (err) {
+      console.error('KV image save error:', err);
+    }
+  }
+  if (IS_SERVERLESS) {
+    state.uploadedImages = state.uploadedImages || {};
+    state.uploadedImages[filename] = { mime, base64 };
+    await saveState();
+  }
+}
+
+async function deleteUploadedImage(filename) {
+  const cleanName = path.basename(String(filename || ''));
+  if (!cleanName || !/^[a-zA-Z0-9._-]+$/.test(cleanName)) return;
+  const safePath = path.resolve(UPLOADS_DIR, cleanName);
+  if (safePath.startsWith(UPLOADS_DIR + path.sep) && fs.existsSync(safePath)) {
+    try {
+      fs.unlinkSync(safePath);
+    } catch {
+      // ignore
+    }
+  }
+  if (state.uploadedImages?.[cleanName]) {
+    delete state.uploadedImages[cleanName];
+  }
+  if (KV_ENABLED) {
+    try {
+      await kvPipeline([['DEL', `${KV_IMG_PREFIX}${cleanName}`]]);
+    } catch {
+      // ignore
+    }
+  }
+}
+
+function asyncHandler(fn) {
+  return (req, res, next) => {
+    Promise.resolve(fn(req, res, next)).catch(next);
+  };
 }
 
 function hashPassword(password) {
@@ -361,14 +522,14 @@ export function createApiApp() {
 
   app.use(async (_req, _res, next) => {
     try {
-      await hydrateFromKvIfConfigured();
+      await syncStateFromKv();
     } catch {
       // ignore hydration errors
     }
     next();
   });
 
-  app.get('/uploads/:filename', (req, res) => {
+  app.get('/uploads/:filename', asyncHandler(async (req, res) => {
     const filename = path.basename(String(req.params.filename || ''));
     if (!/^[a-zA-Z0-9._-]+$/.test(filename)) {
       res.status(400).end();
@@ -386,11 +547,42 @@ export function createApiApp() {
       res.send(Buffer.from(cached.base64, 'base64'));
       return;
     }
+    if (KV_ENABLED) {
+      try {
+        const rawImg = await kvGet(`${KV_IMG_PREFIX}${filename}`);
+        if (typeof rawImg === 'string' && rawImg.length > 2) {
+          const parsedImg = JSON.parse(rawImg);
+          if (parsedImg?.base64 && parsedImg?.mime) {
+            const buf = Buffer.from(parsedImg.base64, 'base64');
+            ensureDirs();
+            if (safePath.startsWith(UPLOADS_DIR + path.sep)) {
+              try {
+                fs.writeFileSync(safePath, buf);
+              } catch {
+                // ignore
+              }
+            }
+            res.setHeader('Content-Type', parsedImg.mime);
+            res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+            res.send(buf);
+            return;
+          }
+        }
+      } catch {
+        // ignore KV image fetch error
+      }
+    }
     res.status(404).end();
-  });
+  }));
 
   app.get('/api/health', (_req, res) => {
-    res.json({ ok: true, service: 'the-lost-soles', serverless: IS_SERVERLESS });
+    res.json({
+      ok: true,
+      service: 'the-lost-soles',
+      serverless: IS_SERVERLESS,
+      cloudSync: KV_ENABLED,
+      stateVersion: state.stateVersion || 0,
+    });
   });
 
   app.get('/api/public/bootstrap', (_req, res) => {
@@ -424,7 +616,7 @@ export function createApiApp() {
     res.json({ valid: verifyScryptHash(password, passwordHash) });
   });
 
-  app.post('/api/auth/register', (req, res) => {
+  app.post('/api/auth/register', asyncHandler(async (req, res) => {
     const ocName = String(req.body?.ocName || '').trim();
     const ign = String(req.body?.ign || '').trim();
     const email = String(req.body?.email || '').trim();
@@ -482,10 +674,10 @@ export function createApiApp() {
       updatedAt: now,
     };
     state.pendingUsers.unshift(record);
-    saveState();
+    await saveState();
 
     res.json({ ok: true, id: pendingId, passwordHash });
-  });
+  }));
 
   app.post('/api/auth/login-player', (req, res) => {
     const emailLower = String(req.body?.email || '').trim().toLowerCase();
@@ -603,7 +795,7 @@ export function createApiApp() {
     });
   });
 
-  app.post('/api/player/admin-application', requireAuth, (req, res) => {
+  app.post('/api/player/admin-application', requireAuth, asyncHandler(async (req, res) => {
     if (!state.serverConfigPublic.recruitmentOpen) {
       res.status(403).json({ error: 'Staff recruitment is currently closed.' });
       return;
@@ -657,9 +849,9 @@ export function createApiApp() {
       createdAt: now,
       updatedAt: now,
     });
-    saveState();
+    await saveState();
     res.json({ ok: true, id: appId });
-  });
+  }));
 
   app.get('/api/support/my-thread', requireAuth, (req, res) => {
     const uid = req.session.sub;
@@ -667,7 +859,7 @@ export function createApiApp() {
     res.json({ messages });
   });
 
-  app.post('/api/support/my-thread/messages', requireAuth, (req, res) => {
+  app.post('/api/support/my-thread/messages', requireAuth, asyncHandler(async (req, res) => {
     const uid = req.session.sub;
     const text = String(req.body?.text || '').trim();
     if (!text) {
@@ -706,11 +898,11 @@ export function createApiApp() {
       createdAt: now,
     };
     state.supportMessages[uid] = [...(state.supportMessages[uid] || []), msg];
-    saveState();
+    await saveState();
     res.json({ ok: true, message: msg });
-  });
+  }));
 
-  app.post('/api/community/upload', requireAuth, (req, res) => {
+  app.post('/api/community/upload', requireAuth, asyncHandler(async (req, res) => {
     const dataUrl = String(req.body?.dataUrl || '');
     const match = /^data:image\/(png|jpeg|jpg|webp);base64,([A-Za-z0-9+/=]+)$/.exec(dataUrl);
     if (!match) {
@@ -725,26 +917,11 @@ export function createApiApp() {
       return;
     }
     const filename = `${crypto.randomUUID()}.${ext}`;
-    ensureDirs();
-    const safePath = path.resolve(UPLOADS_DIR, filename);
-    if (!safePath.startsWith(UPLOADS_DIR + path.sep)) {
-      res.status(400).json({ error: 'Invalid upload path.' });
-      return;
-    }
-    try {
-      fs.writeFileSync(safePath, buf);
-    } catch {
-      // Fallback to state cache
-    }
-    if (IS_SERVERLESS) {
-      state.uploadedImages = state.uploadedImages || {};
-      state.uploadedImages[filename] = { mime, base64: match[2] };
-      saveState();
-    }
+    await saveUploadedImage(filename, mime, match[2], buf);
     res.json({ imageUrl: `/uploads/${filename}`, storagePath: `local:${filename}` });
-  });
+  }));
 
-  app.post('/api/community/posts', requireAuth, (req, res) => {
+  app.post('/api/community/posts', requireAuth, asyncHandler(async (req, res) => {
     const session = req.session;
     const isAdmin = session.kind === 'admin';
     const user = !isAdmin ? state.users.find((u) => u.id === session.sub && u.status === 'active') : null;
@@ -780,12 +957,12 @@ export function createApiApp() {
       updatedAt: now,
     };
     state.communityPosts.unshift(post);
-    saveState();
+    await saveState();
     const { likesBy: _ignoredLikes, ...copy } = post;
     res.json({ ok: true, post: copy });
-  });
+  }));
 
-  app.post('/api/community/posts/:postId/like', requireAuth, (req, res) => {
+  app.post('/api/community/posts/:postId/like', requireAuth, asyncHandler(async (req, res) => {
     const post = state.communityPosts.find((p) => p.id === req.params.postId);
     if (!post) {
       res.status(404).json({ error: 'Post not found.' });
@@ -805,15 +982,15 @@ export function createApiApp() {
     }
     post.likesBy = likesBy;
     post.updatedAt = Date.now();
-    saveState();
+    await saveState();
     res.json({ ok: true, liked, likesCount: post.likesCount });
-  });
+  }));
 
   app.get('/api/community/posts/:postId/comments', (req, res) => {
     res.json({ comments: state.postComments[req.params.postId] || [] });
   });
 
-  app.post('/api/community/posts/:postId/comments', requireAuth, (req, res) => {
+  app.post('/api/community/posts/:postId/comments', requireAuth, asyncHandler(async (req, res) => {
     const post = state.communityPosts.find((p) => p.id === req.params.postId);
     if (!post) {
       res.status(404).json({ error: 'Post not found.' });
@@ -843,11 +1020,11 @@ export function createApiApp() {
     state.postComments[post.id] = [...(state.postComments[post.id] || []), comment];
     post.commentsCount += 1;
     post.updatedAt = Date.now();
-    saveState();
+    await saveState();
     res.json({ ok: true, comment, commentsCount: post.commentsCount });
-  });
+  }));
 
-  app.post('/api/community/reports', requireAuth, (req, res) => {
+  app.post('/api/community/reports', requireAuth, asyncHandler(async (req, res) => {
     const post = state.communityPosts.find((p) => p.id === req.body?.postId);
     if (!post) {
       res.status(404).json({ error: 'Post not found.' });
@@ -875,9 +1052,9 @@ export function createApiApp() {
       createdAt: now,
       updatedAt: now,
     });
-    saveState();
+    await saveState();
     res.json({ ok: true, id: repId });
-  });
+  }));
 
   app.get('/api/admin/dashboard', requireAdmin, (req, res) => {
     const role = req.session.role;
@@ -907,7 +1084,7 @@ export function createApiApp() {
     });
   });
 
-  app.post('/api/admin/approve-user', requireAdmin, (req, res) => {
+  app.post('/api/admin/approve-user', requireAdmin, asyncHandler(async (req, res) => {
     const role = req.session.role;
     if (role === 'Reception Admin' || role === 'HR Admin Supervisor') {
       res.status(403).json({ error: 'Insufficient permissions to approve players.' });
@@ -954,11 +1131,11 @@ export function createApiApp() {
       `${pending.ocName} (${pending.ign})`,
       `Approved registration and assigned Server Code ${serverCode}`
     );
-    saveState();
+    await saveState();
     res.json({ ok: true, user: sanitizeUserForClient(newUser), serverCode });
-  });
+  }));
 
-  app.post('/api/admin/reject-user', requireAdmin, (req, res) => {
+  app.post('/api/admin/reject-user', requireAdmin, asyncHandler(async (req, res) => {
     const role = req.session.role;
     if (role === 'Reception Admin' || role === 'HR Admin Supervisor') {
       res.status(403).json({ error: 'Insufficient permissions.' });
@@ -982,11 +1159,11 @@ export function createApiApp() {
       `${pending.ocName} (${pending.ign})`,
       'Application declined.'
     );
-    saveState();
+    await saveState();
     res.json({ ok: true });
-  });
+  }));
 
-  app.post('/api/admin/ban-user', requireAdmin, (req, res) => {
+  app.post('/api/admin/ban-user', requireAdmin, asyncHandler(async (req, res) => {
     const role = req.session.role;
     const target = state.users.find((u) => u.id === req.body?.targetUserId);
     const reason = String(req.body?.reason || '').trim();
@@ -1014,7 +1191,7 @@ export function createApiApp() {
         String(target.ign),
         `Direct ban: ${reason}`
       );
-      saveState();
+      await saveState();
       res.json({ ok: true, mode: 'direct' });
       return;
     }
@@ -1044,15 +1221,15 @@ export function createApiApp() {
         String(target.ign),
         `Submitted ban request: ${reason}`
       );
-      saveState();
+      await saveState();
       res.json({ ok: true, mode: 'pending' });
       return;
     }
 
     res.status(403).json({ error: 'Your role cannot ban players.' });
-  });
+  }));
 
-  app.post('/api/admin/resolve-ban', requireAdmin, (req, res) => {
+  app.post('/api/admin/resolve-ban', requireAdmin, asyncHandler(async (req, res) => {
     const role = req.session.role;
     if (role !== 'Super Admin' && role !== 'HR Supervisor Admin') {
       res.status(403).json({ error: 'Only HR Supervisor Admin or Super Admin can resolve ban requests.' });
@@ -1085,11 +1262,11 @@ export function createApiApp() {
       String(banReq.targetIgn),
       String(banReq.reason)
     );
-    saveState();
+    await saveState();
     res.json({ ok: true });
-  });
+  }));
 
-  app.post('/api/admin/reports/:reportId/resolve', requireAdmin, (req, res) => {
+  app.post('/api/admin/reports/:reportId/resolve', requireAdmin, asyncHandler(async (req, res) => {
     const role = req.session.role;
     if (role !== 'Super Admin' && role !== 'Guild Master Admin Supervisor' && role !== 'Guild Master Admin') {
       res.status(403).json({ error: 'Insufficient permissions to resolve post reports.' });
@@ -1110,14 +1287,7 @@ export function createApiApp() {
       if (postIdx >= 0) {
         const sp = String(state.communityPosts[postIdx].storagePath || '');
         if (sp.startsWith('local:')) {
-          const fileName = path.basename(sp.slice(6));
-          const filePath = path.resolve(UPLOADS_DIR, fileName);
-          if (filePath.startsWith(UPLOADS_DIR + path.sep) && fs.existsSync(filePath)) {
-            fs.unlinkSync(filePath);
-          }
-          if (state.uploadedImages?.[fileName]) {
-            delete state.uploadedImages[fileName];
-          }
+          await deleteUploadedImage(sp.slice(6));
         }
         state.communityPosts.splice(postIdx, 1);
       }
@@ -1130,11 +1300,11 @@ export function createApiApp() {
       String(rep.postTitle),
       String(rep.reason)
     );
-    saveState();
+    await saveState();
     res.json({ ok: true });
-  });
+  }));
 
-  app.delete('/api/admin/posts/:postId', requireAdmin, (req, res) => {
+  app.delete('/api/admin/posts/:postId', requireAdmin, asyncHandler(async (req, res) => {
     const role = req.session.role;
     if (role !== 'Super Admin' && role !== 'Guild Master Admin Supervisor' && role !== 'Guild Master Admin') {
       res.status(403).json({ error: 'Insufficient permissions.' });
@@ -1148,10 +1318,7 @@ export function createApiApp() {
     const removed = state.communityPosts[idx];
     const sp = String(removed.storagePath || '');
     if (sp.startsWith('local:')) {
-      const fileName = path.basename(sp.slice(6));
-      if (state.uploadedImages?.[fileName]) {
-        delete state.uploadedImages[fileName];
-      }
+      await deleteUploadedImage(sp.slice(6));
     }
     state.communityPosts.splice(idx, 1);
     pushAuditLog(
@@ -1162,11 +1329,11 @@ export function createApiApp() {
       String(removed.title),
       `Removed post by ${removed.authorName}`
     );
-    saveState();
+    await saveState();
     res.json({ ok: true });
-  });
+  }));
 
-  app.post('/api/admin/news', requireAdmin, (req, res) => {
+  app.post('/api/admin/news', requireAdmin, asyncHandler(async (req, res) => {
     const role = req.session.role;
     if (role !== 'Super Admin' && role !== 'Guild Master Admin Supervisor' && role !== 'Guild Master Admin') {
       res.status(403).json({ error: 'Insufficient permissions to publish announcements.' });
@@ -1192,11 +1359,11 @@ export function createApiApp() {
     };
     state.news.unshift(item);
     pushAuditLog(req.session.username || 'Admin', role, req.session.sub, 'NEWS_PUBLISHED', item.title, item.category);
-    saveState();
+    await saveState();
     res.json({ ok: true, item });
-  });
+  }));
 
-  app.delete('/api/admin/news/:newsId', requireAdmin, (req, res) => {
+  app.delete('/api/admin/news/:newsId', requireAdmin, asyncHandler(async (req, res) => {
     const role = req.session.role;
     if (role !== 'Super Admin' && role !== 'Guild Master Admin Supervisor') {
       res.status(403).json({ error: 'Guild Master Admin cannot directly delete announcements.' });
@@ -1210,11 +1377,11 @@ export function createApiApp() {
     const removed = state.news[idx];
     state.news.splice(idx, 1);
     pushAuditLog(req.session.username || 'Admin', role, req.session.sub, 'NEWS_DELETED', String(removed.title), 'Deleted announcement');
-    saveState();
+    await saveState();
     res.json({ ok: true });
-  });
+  }));
 
-  app.post('/api/admin/news/:newsId/flag', requireAdmin, (req, res) => {
+  app.post('/api/admin/news/:newsId/flag', requireAdmin, asyncHandler(async (req, res) => {
     const role = req.session.role;
     if (role !== 'Guild Master Admin' && role !== 'Guild Master Admin Supervisor' && role !== 'Super Admin') {
       res.status(403).json({ error: 'Insufficient permissions.' });
@@ -1230,11 +1397,11 @@ export function createApiApp() {
     item.flagReason = String(req.body?.reason || '').trim().slice(0, 500);
     item.updatedAt = Date.now();
     pushAuditLog(req.session.username || 'Admin', role, req.session.sub, 'NEWS_FLAGGED_FOR_DELETION', String(item.title), String(item.flagReason));
-    saveState();
+    await saveState();
     res.json({ ok: true });
-  });
+  }));
 
-  app.post('/api/admin/recruitment/toggle', requireAdmin, (req, res) => {
+  app.post('/api/admin/recruitment/toggle', requireAdmin, asyncHandler(async (req, res) => {
     const role = req.session.role;
     if (
       role !== 'Super Admin' &&
@@ -1256,11 +1423,11 @@ export function createApiApp() {
       'server_config/public',
       `Set recruitmentOpen to ${state.serverConfigPublic.recruitmentOpen}`
     );
-    saveState();
+    await saveState();
     res.json({ ok: true, recruitmentOpen: state.serverConfigPublic.recruitmentOpen });
-  });
+  }));
 
-  app.post('/api/admin/applications/:appId/resolve', requireAdmin, (req, res) => {
+  app.post('/api/admin/applications/:appId/resolve', requireAdmin, asyncHandler(async (req, res) => {
     const role = req.session.role;
     if (role !== 'Super Admin' && role !== 'HR Admin Supervisor') {
       res.status(403).json({ error: 'Only Super Admin or HR Admin Supervisor can onboard staff.' });
@@ -1279,7 +1446,7 @@ export function createApiApp() {
       appItem.reviewedBy = req.session.username || 'Admin';
       appItem.updatedAt = Date.now();
       pushAuditLog(req.session.username || 'Admin', role, req.session.sub, 'ADMIN_APP_REJECTED', String(appItem.desiredAdminUsername), 'Declined');
-      saveState();
+      await saveState();
       res.json({ ok: true });
       return;
     }
@@ -1322,11 +1489,11 @@ export function createApiApp() {
     appItem.reviewedBy = req.session.username || 'Admin';
     appItem.updatedAt = now;
     pushAuditLog(req.session.username || 'Admin', role, req.session.sub, 'ADMIN_HIRED', `${newAdmin.username} (${appItem.ign})`, `Onboarded as ${assignedRole}`);
-    saveState();
+    await saveState();
     res.json({ ok: true, admin: sanitizeAdminForClient(newAdmin) });
-  });
+  }));
 
-  app.post('/api/admin/promotions', requireAdmin, (req, res) => {
+  app.post('/api/admin/promotions', requireAdmin, asyncHandler(async (req, res) => {
     const requestedRole = String(req.body?.requestedRole || '').trim();
     const justification = String(req.body?.justification || '').trim();
     if (justification.length < 20) {
@@ -1349,11 +1516,11 @@ export function createApiApp() {
       updatedAt: now,
     });
     pushAuditLog(req.session.username || 'Admin', req.session.role, req.session.sub, 'PROMOTION_REQUESTED', req.session.username || '', `Requested ${requestedRole}`);
-    saveState();
+    await saveState();
     res.json({ ok: true });
-  });
+  }));
 
-  app.post('/api/admin/promotions/:promoId/resolve', requireAdmin, (req, res) => {
+  app.post('/api/admin/promotions/:promoId/resolve', requireAdmin, asyncHandler(async (req, res) => {
     const role = req.session.role;
     if (role !== 'Super Admin' && role !== 'HR Admin Supervisor' && role !== 'HR Supervisor Admin') {
       res.status(403).json({ error: 'Insufficient permissions.' });
@@ -1395,11 +1562,11 @@ export function createApiApp() {
     promo.reviewedBy = req.session.username || 'Admin';
     promo.updatedAt = Date.now();
     pushAuditLog(req.session.username || 'Admin', role, req.session.sub, approve ? 'PROMOTION_APPROVED' : 'PROMOTION_REJECTED', String(promo.staffUsername), String(promo.requestedRole));
-    saveState();
+    await saveState();
     res.json({ ok: true });
-  });
+  }));
 
-  app.post('/api/admin/staff/:adminId/role', requireAdmin, (req, res) => {
+  app.post('/api/admin/staff/:adminId/role', requireAdmin, asyncHandler(async (req, res) => {
     const actorRole = req.session.role;
     if (actorRole !== 'Super Admin') {
       res.status(403).json({ error: 'Only Super Admin can directly promote or change staff roles.' });
@@ -1462,11 +1629,11 @@ export function createApiApp() {
       `${target.username} (${target.adminId})`,
       `Changed role directly from ${previousRole} to ${newRole}`
     );
-    saveState();
+    await saveState();
     res.json({ ok: true, admin: sanitizeAdminForClient(target) });
-  });
+  }));
 
-  app.post('/api/admin/staff/:adminId/revoke', requireAdmin, (req, res) => {
+  app.post('/api/admin/staff/:adminId/revoke', requireAdmin, asyncHandler(async (req, res) => {
     const actorRole = req.session.role;
     if (actorRole !== 'Super Admin') {
       res.status(403).json({ error: 'Only Super Admin can remove admins.' });
@@ -1508,11 +1675,11 @@ export function createApiApp() {
       `${target.username} (${target.adminId})`,
       `Removed from ${previousRole} and revoked Admin Portal access`
     );
-    saveState();
+    await saveState();
     res.json({ ok: true, admin: sanitizeAdminForClient(target) });
-  });
+  }));
 
-  app.delete('/api/admin/staff/:adminId', requireAdmin, (req, res) => {
+  app.delete('/api/admin/staff/:adminId', requireAdmin, asyncHandler(async (req, res) => {
     const actorRole = req.session.role;
     if (actorRole !== 'Super Admin') {
       res.status(403).json({ error: 'Only Super Admin can delete admin accounts.' });
@@ -1555,15 +1722,15 @@ export function createApiApp() {
       `${target.username} (${target.adminId})`,
       `Permanently deleted admin account (previous role: ${target.role})`
     );
-    saveState();
+    await saveState();
     res.json({ ok: true });
-  });
+  }));
 
   app.get('/api/admin/support/:threadId/messages', requireAdmin, (req, res) => {
     res.json({ messages: state.supportMessages[req.params.threadId] || [] });
   });
 
-  app.post('/api/admin/support/:threadId/messages', requireAdmin, (req, res) => {
+  app.post('/api/admin/support/:threadId/messages', requireAdmin, asyncHandler(async (req, res) => {
     const thread = state.supportThreads.find((t) => t.id === req.params.threadId);
     if (!thread) {
       res.status(404).json({ error: 'Support thread not found.' });
@@ -1587,11 +1754,11 @@ export function createApiApp() {
     thread.unreadByAdmin = false;
     thread.updatedAt = now;
     state.supportMessages[thread.id] = [...(state.supportMessages[thread.id] || []), msg];
-    saveState();
+    await saveState();
     res.json({ ok: true, message: msg });
-  });
+  }));
 
-  app.post('/api/admin/server-config', requireAdmin, (req, res) => {
+  app.post('/api/admin/server-config', requireAdmin, asyncHandler(async (req, res) => {
     const role = req.session.role;
     if (role !== 'Super Admin' && role !== 'Guild Master Admin Supervisor' && role !== 'Guild Master Admin') {
       res.status(403).json({ error: 'Insufficient permissions.' });
@@ -1615,9 +1782,9 @@ export function createApiApp() {
       };
     }
     pushAuditLog(req.session.username || 'Admin', role, req.session.sub, 'SERVER_CONFIG_UPDATED', 'server_config', 'Updated realm config');
-    saveState();
+    await saveState();
     res.json({ ok: true, serverConfigPublic: state.serverConfigPublic, serverConfigPrivate: state.serverConfigPrivate });
-  });
+  }));
 
   app.use('/api', (_req, res) => {
     res.status(404).json({ error: 'API endpoint not found.' });
