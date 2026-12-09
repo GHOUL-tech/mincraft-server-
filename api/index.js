@@ -400,7 +400,7 @@ export async function pushSnapshotToGoogleSheets(
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
       redirect: 'follow',
-      signal: AbortSignal.timeout(15000),
+      signal: AbortSignal.timeout(25000),
     });
 
     const text = await res.text();
@@ -718,6 +718,31 @@ export function createApiApp() {
     res.status(404).end();
   }));
 
+  function getRuntimeEmailJsConfig() {
+    const clean = (val, placeholder) => {
+      const s = String(val || '').trim();
+      return !s || s === placeholder ? '' : s;
+    };
+    const serviceID = clean(
+      process.env.VITE_EMAILJS_SERVICE_ID || process.env.EMAILJS_SERVICE_ID,
+      'YOUR_EMAILJS_SERVICE_ID'
+    );
+    const templateID = clean(
+      process.env.VITE_EMAILJS_TEMPLATE_ID || process.env.EMAILJS_TEMPLATE_ID,
+      'YOUR_EMAILJS_TEMPLATE_ID'
+    );
+    const publicKey = clean(
+      process.env.VITE_EMAILJS_PUBLIC_KEY || process.env.EMAILJS_PUBLIC_KEY,
+      'YOUR_EMAILJS_PUBLIC_KEY'
+    );
+    return {
+      configured: Boolean(serviceID && templateID && publicKey),
+      serviceID,
+      templateID,
+      publicKey,
+    };
+  }
+
   app.get('/api/health', (_req, res) => {
     res.json({
       ok: true,
@@ -725,8 +750,13 @@ export function createApiApp() {
       serverless: IS_SERVERLESS,
       cloudSync: KV_ENABLED,
       sheetsBackup: Boolean(getConfiguredSheetsUrl()),
+      emailjsConfigured: getRuntimeEmailJsConfig().configured,
       stateVersion: state.stateVersion || 0,
     });
+  });
+
+  app.get('/api/admin/emailjs-config', requireAdmin, (_req, res) => {
+    res.json(getRuntimeEmailJsConfig());
   });
 
   app.get('/api/public/bootstrap', (_req, res) => {

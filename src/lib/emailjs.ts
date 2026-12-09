@@ -27,32 +27,68 @@ export interface ApprovalEmailPayload {
   serverCode: string;
 }
 
-export function isEmailJSConfigured(): boolean {
+export function isEmailJSConfigured(cfg = EMAILJS_CONFIG): boolean {
   return (
-    EMAILJS_CONFIG.serviceID !== 'YOUR_EMAILJS_SERVICE_ID' &&
-    EMAILJS_CONFIG.templateID !== 'YOUR_EMAILJS_TEMPLATE_ID' &&
-    EMAILJS_CONFIG.publicKey !== 'YOUR_EMAILJS_PUBLIC_KEY' &&
-    Boolean(EMAILJS_CONFIG.serviceID) &&
-    Boolean(EMAILJS_CONFIG.templateID) &&
-    Boolean(EMAILJS_CONFIG.publicKey)
+    cfg.serviceID !== 'YOUR_EMAILJS_SERVICE_ID' &&
+    cfg.templateID !== 'YOUR_EMAILJS_TEMPLATE_ID' &&
+    cfg.publicKey !== 'YOUR_EMAILJS_PUBLIC_KEY' &&
+    Boolean(cfg.serviceID) &&
+    Boolean(cfg.templateID) &&
+    Boolean(cfg.publicKey)
   );
 }
 
+async function resolveEmailJSConfig(authToken?: string) {
+  if (isEmailJSConfigured(EMAILJS_CONFIG)) {
+    return EMAILJS_CONFIG;
+  }
+
+  if (authToken) {
+    try {
+      const res = await fetch('/api/admin/emailjs-config', {
+        headers: { Authorization: `Bearer ${authToken}` },
+      });
+      if (res.ok) {
+        const data = (await res.json()) as {
+          configured?: boolean;
+          serviceID?: string;
+          templateID?: string;
+          publicKey?: string;
+        };
+        if (data.configured && data.serviceID && data.templateID && data.publicKey) {
+          return {
+            serviceID: data.serviceID,
+            templateID: data.templateID,
+            publicKey: data.publicKey,
+          };
+        }
+      }
+    } catch {
+      // Fall through to unconfigured message
+    }
+  }
+
+  return EMAILJS_CONFIG;
+}
+
 export async function sendApprovalEmail(
-  payload: ApprovalEmailPayload
+  payload: ApprovalEmailPayload,
+  authToken?: string
 ): Promise<{ sent: boolean; message: string }> {
-  if (!isEmailJSConfigured()) {
+  const cfg = await resolveEmailJSConfig(authToken);
+
+  if (!isEmailJSConfigured(cfg)) {
     return {
       sent: false,
       message:
-        'Account activated in Firestore. Connect your EmailJS serviceID, templateID, and publicKey in .env to deliver automatic confirmation emails.',
+        'Account activated. Set EMAILJS_SERVICE_ID, EMAILJS_TEMPLATE_ID, and EMAILJS_PUBLIC_KEY in Secrets / Environment Variables to send approval emails.',
     };
   }
 
   try {
     await emailjs.send(
-      EMAILJS_CONFIG.serviceID,
-      EMAILJS_CONFIG.templateID,
+      cfg.serviceID,
+      cfg.templateID,
       {
         to_name: payload.toName,
         to_email: payload.toEmail,
@@ -62,7 +98,7 @@ export async function sendApprovalEmail(
         server_name: 'The Lost Soles',
       },
       {
-        publicKey: EMAILJS_CONFIG.publicKey,
+        publicKey: cfg.publicKey,
       }
     );
     return {
@@ -70,7 +106,12 @@ export async function sendApprovalEmail(
       message: `Confirmation email sent via EmailJS to ${payload.toEmail}.`,
     };
   } catch (error) {
-    const reason = error instanceof Error ? error.message : 'EmailJS delivery failed';
+    const reason =
+      error instanceof Error
+        ? error.message
+        : typeof error === 'object' && error !== null && 'text' in error
+          ? String((error as { text?: unknown }).text || 'EmailJS delivery failed')
+          : 'EmailJS delivery failed';
     return {
       sent: false,
       message: `Account activated, but EmailJS failed: ${reason}`,

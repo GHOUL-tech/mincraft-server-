@@ -320,13 +320,16 @@ export function AdminPortalPage() {
         throw new Error(data.error || 'Failed to approve registration.');
       }
 
-      const emailResult = await sendApprovalEmail({
-        toName: pending.ocName,
-        toEmail: pending.email,
-        ign: pending.ign,
-        serverIp: serverConfigPrivate.serverIp,
-        serverCode: data.serverCode,
-      });
+      const emailResult = await sendApprovalEmail(
+        {
+          toName: pending.ocName,
+          toEmail: pending.email,
+          ign: pending.ign,
+          serverIp: serverConfigPrivate.serverIp,
+          serverCode: data.serverCode,
+        },
+        authToken
+      );
 
       await loadDashboard();
       notify(`Approved ${pending.ign} (Code: ${data.serverCode}). ${emailResult.message}`);
