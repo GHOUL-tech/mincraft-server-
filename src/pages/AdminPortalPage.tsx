@@ -10,8 +10,10 @@ import {
   Database,
   FileWarning,
   Flag,
+  Mail,
   MessageSquare,
   Newspaper,
+  Pencil,
   Send,
   Settings,
   Shield,
@@ -24,8 +26,12 @@ import {
   XCircle,
 } from 'lucide-react';
 import { useApp } from '../context/AppContext';
-import { getCountryFlag } from '../lib/countries';
-import { sendApprovalEmail } from '../lib/emailjs';
+import { ALL_COUNTRIES, getCountryFlag } from '../lib/countries';
+import {
+  EmailJSConfigStatus,
+  fetchEmailJSConfigStatus,
+  sendApprovalEmail,
+} from '../lib/emailjs';
 import { storage } from '../lib/firebase';
 import {
   mirrorCommentToFirebaseFirst,
@@ -151,6 +157,21 @@ export function AdminPortalPage() {
   } | null>(null);
   const [staffActionBusy, setStaffActionBusy] = useState(false);
   const [backingUpSheets, setBackingUpSheets] = useState(false);
+  const [emailConfigStatus, setEmailConfigStatus] = useState<EmailJSConfigStatus | null>(null);
+  const [emailIssueBanner, setEmailIssueBanner] = useState<string>('');
+  const [resendingEmailId, setResendingEmailId] = useState<string | null>(null);
+
+  // Edit player modal state
+  const [editPlayerTarget, setEditPlayerTarget] = useState<UserProfile | null>(null);
+  const [editPlayerOcName, setEditPlayerOcName] = useState('');
+  const [editPlayerIgn, setEditPlayerIgn] = useState('');
+  const [editPlayerEmail, setEditPlayerEmail] = useState('');
+  const [editPlayerAge, setEditPlayerAge] = useState('');
+  const [editPlayerGender, setEditPlayerGender] = useState('Prefer not to say');
+  const [editPlayerCountry, setEditPlayerCountry] = useState('');
+  const [editPlayerServerCode, setEditPlayerServerCode] = useState('');
+  const [editPlayerNewPassword, setEditPlayerNewPassword] = useState('');
+  const [savingPlayerEdit, setSavingPlayerEdit] = useState(false);
 
   // Server settings editor
   const [editOnline, setEditOnline] = useState(serverConfigPublic.serverOnline);
@@ -238,6 +259,9 @@ export function AdminPortalPage() {
   useEffect(() => {
     if (!authToken || !adminProfile || !isAdminSessionActive) return;
     void loadDashboard();
+    void fetchEmailJSConfigStatus(authToken).then((status) => {
+      if (status) setEmailConfigStatus(status);
+    });
     const timer = setInterval(() => {
       void loadDashboard();
     }, 5000);
@@ -330,6 +354,12 @@ export function AdminPortalPage() {
         },
         authToken
       );
+
+      if (!emailResult.sent) {
+        setEmailIssueBanner(emailResult.message);
+      } else {
+        setEmailIssueBanner('');
+      }
 
       await loadDashboard();
       notify(`Approved ${pending.ign} (Code: ${data.serverCode}). ${emailResult.message}`);
@@ -942,6 +972,81 @@ export function AdminPortalPage() {
     }
   };
 
+  const openEditPlayerModal = (player: UserProfile) => {
+    setEditPlayerTarget(player);
+    setEditPlayerOcName(player.ocName);
+    setEditPlayerIgn(player.ign);
+    setEditPlayerEmail(player.email);
+    setEditPlayerAge(String(player.age));
+    setEditPlayerGender(player.gender || 'Prefer not to say');
+    setEditPlayerCountry(player.country);
+    setEditPlayerServerCode(player.serverCode);
+    setEditPlayerNewPassword('');
+  };
+
+  const handleSavePlayerEdit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!editPlayerTarget || savingPlayerEdit) return;
+    setSavingPlayerEdit(true);
+    try {
+      const res = await fetch('/api/admin/update-user', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${authToken}`,
+        },
+        body: JSON.stringify({
+          targetUserId: editPlayerTarget.id,
+          ocName: editPlayerOcName,
+          ign: editPlayerIgn,
+          email: editPlayerEmail,
+          age: Number(editPlayerAge),
+          gender: editPlayerGender,
+          country: editPlayerCountry,
+          serverCode: editPlayerServerCode,
+          newPassword: editPlayerNewPassword,
+        }),
+      });
+      const data = await parseJsonResponse<{ ok?: boolean; error?: string }>(res);
+      if (!res.ok || !data.ok) {
+        throw new Error(data.error || 'Failed to update player data.');
+      }
+      setEditPlayerTarget(null);
+      setEditPlayerNewPassword('');
+      await loadDashboard();
+      notify(`Updated player profile for ${editPlayerIgn} and synced backup.`);
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'Failed to update player data.');
+    } finally {
+      setSavingPlayerEdit(false);
+    }
+  };
+
+  const handleResendApprovalEmail = async (player: UserProfile) => {
+    if (resendingEmailId) return;
+    setResendingEmailId(player.id);
+    try {
+      const emailResult = await sendApprovalEmail(
+        {
+          toName: player.ocName,
+          toEmail: player.email,
+          ign: player.ign,
+          serverIp: player.serverIp || serverConfigPrivate.serverIp,
+          serverCode: player.serverCode,
+        },
+        authToken
+      );
+      if (!emailResult.sent) {
+        setEmailIssueBanner(emailResult.message);
+      } else {
+        setEmailIssueBanner('');
+      }
+      notify(emailResult.message);
+    } finally {
+      setResendingEmailId(null);
+    }
+  };
+
   const filteredPlayers = usersList.filter((u) => {
     const q = playerSearch.trim().toLowerCase();
     if (!q) return true;
@@ -1367,6 +1472,34 @@ export function AdminPortalPage() {
             </span>
           </div>
 
+          {emailConfigStatus && !emailConfigStatus.configured && (
+            <div className="p-3.5 bg-[#FFB703]/10 border border-[#FFB703]/50 text-xs text-[#FFE082]">
+              EmailJS is not configured yet. Add <strong>EMAILJS_SERVICE_ID</strong>,{' '}
+              <strong>EMAILJS_TEMPLATE_ID</strong>, and <strong>EMAILJS_PUBLIC_KEY</strong> to Secrets / Environment Variables.
+            </div>
+          )}
+
+          {emailConfigStatus?.configured && emailConfigStatus.serviceIdLooksInvalid && (
+            <div className="p-3.5 bg-[#DC2626]/15 border border-[#DC2626]/60 text-xs text-[#FCA5A5]">
+              <strong>EmailJS Warning:</strong> Your <code>EMAILJS_SERVICE_ID</code> does not start with{' '}
+              <code>service_</code>. Open <strong>EmailJS → Email Services</strong> and copy your{' '}
+              <code>service_xxxxxxx</code> ID (do not put your Private Key in <code>EMAILJS_SERVICE_ID</code>).
+            </div>
+          )}
+
+          {emailIssueBanner && (
+            <div className="p-3.5 bg-[#DC2626]/15 border border-[#DC2626]/60 text-xs text-[#FCA5A5] flex items-start justify-between gap-3">
+              <span>{emailIssueBanner}</span>
+              <button
+                type="button"
+                onClick={() => setEmailIssueBanner('')}
+                className="text-white/80 hover:text-white font-bold cursor-pointer"
+              >
+                Dismiss
+              </button>
+            </div>
+          )}
+
           {openPendingSignups.length === 0 ? (
             <div className="voxel-panel p-10 text-center text-sm text-[#9AA6B2]">
               No pending player registrations in the queue.
@@ -1427,7 +1560,15 @@ export function AdminPortalPage() {
       {tab === 'players' && canSeePlayers && (
         <div className="space-y-6">
           <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-            <h2 className="font-pixel text-xl text-white">Whitelisted Players</h2>
+            <div>
+              <h2 className="font-pixel text-xl text-white">Whitelisted Players</h2>
+              {emailConfigStatus?.configured && (
+                <p className="text-[11px] font-mono text-[#788591] mt-1">
+                  EmailJS: <span className="text-[#CBD5E1]">{emailConfigStatus.serviceID}</span> · Template:{' '}
+                  <span className="text-[#CBD5E1]">{emailConfigStatus.templateID}</span>
+                </p>
+              )}
+            </div>
             <input
               type="text"
               value={playerSearch}
@@ -1440,6 +1581,19 @@ export function AdminPortalPage() {
           {isHRAdmin && (
             <div className="p-3.5 bg-[#FFB703]/10 border border-[#FFB703]/40 text-xs text-[#FFE082]">
               HR Admin Policy: Initiated bans enter a <strong>Pending Approval</strong> state until approved by an HR Supervisor Admin.
+            </div>
+          )}
+
+          {emailIssueBanner && (
+            <div className="p-3.5 bg-[#DC2626]/15 border border-[#DC2626]/60 text-xs text-[#FCA5A5] flex items-start justify-between gap-3">
+              <span>{emailIssueBanner}</span>
+              <button
+                type="button"
+                onClick={() => setEmailIssueBanner('')}
+                className="text-white/80 hover:text-white font-bold cursor-pointer"
+              >
+                Dismiss
+              </button>
             </div>
           )}
 
@@ -1479,32 +1633,198 @@ export function AdminPortalPage() {
                       )}
                     </td>
                     <td className="py-3 px-4 text-right">
-                      {u.status === 'active' && (canBanDirectly || canSubmitBanRequest) && (
+                      <div className="inline-flex items-center justify-end gap-1.5 flex-wrap">
                         <button
                           type="button"
-                          onClick={() => setBanTarget(u)}
-                          className="px-3 py-1.5 bg-[#DC2626]/20 border border-[#DC2626]/60 text-[#FCA5A5] font-semibold inline-flex items-center gap-1 cursor-pointer hover:bg-[#DC2626]/30"
+                          onClick={() => openEditPlayerModal(u)}
+                          className="px-2.5 py-1.5 bg-[#262B31] border border-[#3A424B] text-[#E2E8F0] font-semibold inline-flex items-center gap-1 cursor-pointer hover:bg-[#323941]"
                         >
-                          <Ban className="w-3.5 h-3.5" />
-                          {canBanDirectly ? 'Ban Player' : 'Request Ban'}
+                          <Pencil className="w-3.5 h-3.5" />
+                          Edit
                         </button>
-                      )}
-                      {u.status === 'banned' && (canBanDirectly || isHRSupervisor) && (
-                        <button
-                          type="button"
-                          onClick={() => void handleUnbanPlayer(u)}
-                          className="px-3 py-1.5 bg-[#38B000]/20 border border-[#38B000]/60 text-[#66E32B] font-semibold inline-flex items-center gap-1 cursor-pointer hover:bg-[#38B000]/30"
-                        >
-                          <CheckCircle2 className="w-3.5 h-3.5" />
-                          Unban Player
-                        </button>
-                      )}
+                        {u.status === 'active' && (
+                          <button
+                            type="button"
+                            disabled={resendingEmailId === u.id}
+                            onClick={() => void handleResendApprovalEmail(u)}
+                            className="px-2.5 py-1.5 bg-[#0EA5E9]/15 border border-[#0EA5E9]/50 text-[#7DD3FC] font-semibold inline-flex items-center gap-1 cursor-pointer hover:bg-[#0EA5E9]/25 disabled:opacity-50"
+                          >
+                            <Mail className="w-3.5 h-3.5" />
+                            {resendingEmailId === u.id ? 'Sending...' : 'Resend Email'}
+                          </button>
+                        )}
+                        {u.status === 'active' && (canBanDirectly || canSubmitBanRequest) && (
+                          <button
+                            type="button"
+                            onClick={() => setBanTarget(u)}
+                            className="px-2.5 py-1.5 bg-[#DC2626]/20 border border-[#DC2626]/60 text-[#FCA5A5] font-semibold inline-flex items-center gap-1 cursor-pointer hover:bg-[#DC2626]/30"
+                          >
+                            <Ban className="w-3.5 h-3.5" />
+                            {canBanDirectly ? 'Ban Player' : 'Request Ban'}
+                          </button>
+                        )}
+                        {u.status === 'banned' && (canBanDirectly || isHRSupervisor) && (
+                          <button
+                            type="button"
+                            onClick={() => void handleUnbanPlayer(u)}
+                            className="px-2.5 py-1.5 bg-[#38B000]/20 border border-[#38B000]/60 text-[#66E32B] font-semibold inline-flex items-center gap-1 cursor-pointer hover:bg-[#38B000]/30"
+                          >
+                            <CheckCircle2 className="w-3.5 h-3.5" />
+                            Unban Player
+                          </button>
+                        )}
+                      </div>
                     </td>
                   </tr>
                 ))}
               </tbody>
             </table>
           </div>
+
+          {editPlayerTarget && (
+            <div className="fixed inset-0 z-50 bg-black/80 flex items-center justify-center p-4 overflow-y-auto">
+              <form
+                onSubmit={handleSavePlayerEdit}
+                className="voxel-panel-elevated w-full max-w-lg p-6 space-y-4 my-auto"
+              >
+                <div className="flex items-center justify-between">
+                  <h3 className="font-pixel text-base text-white">
+                    Edit Player Data — @{editPlayerTarget.ign}
+                  </h3>
+                  <button
+                    type="button"
+                    onClick={() => setEditPlayerTarget(null)}
+                    className="text-xs text-[#9AA6B2] hover:text-white cursor-pointer"
+                  >
+                    Close
+                  </button>
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
+                  <div className="space-y-1">
+                    <label className="block font-semibold text-[#CBD5E1]">OC Name</label>
+                    <input
+                      type="text"
+                      required
+                      minLength={2}
+                      maxLength={50}
+                      value={editPlayerOcName}
+                      onChange={(e) => setEditPlayerOcName(e.target.value)}
+                      className="voxel-input w-full px-3 py-2"
+                    />
+                  </div>
+                  <div className="space-y-1">
+                    <label className="block font-semibold text-[#CBD5E1]">Minecraft IGN</label>
+                    <input
+                      type="text"
+                      required
+                      minLength={3}
+                      maxLength={32}
+                      value={editPlayerIgn}
+                      onChange={(e) => setEditPlayerIgn(e.target.value)}
+                      className="voxel-input w-full px-3 py-2 font-mono"
+                    />
+                  </div>
+                  <div className="space-y-1 sm:col-span-2">
+                    <label className="block font-semibold text-[#CBD5E1]">Email Address</label>
+                    <input
+                      type="email"
+                      required
+                      value={editPlayerEmail}
+                      onChange={(e) => setEditPlayerEmail(e.target.value)}
+                      className="voxel-input w-full px-3 py-2"
+                    />
+                  </div>
+                  <div className="space-y-1">
+                    <label className="block font-semibold text-[#CBD5E1]">Age</label>
+                    <input
+                      type="number"
+                      required
+                      min={13}
+                      max={120}
+                      value={editPlayerAge}
+                      onChange={(e) => setEditPlayerAge(e.target.value)}
+                      className="voxel-input w-full px-3 py-2"
+                    />
+                  </div>
+                  <div className="space-y-1">
+                    <label className="block font-semibold text-[#CBD5E1]">Gender</label>
+                    <select
+                      value={editPlayerGender}
+                      onChange={(e) => setEditPlayerGender(e.target.value)}
+                      className="voxel-input w-full px-3 py-2"
+                    >
+                      <option value="Male">Male</option>
+                      <option value="Female">Female</option>
+                      <option value="Non-binary">Non-binary</option>
+                      <option value="Prefer not to say">Prefer not to say</option>
+                    </select>
+                  </div>
+                  <div className="space-y-1">
+                    <label className="block font-semibold text-[#CBD5E1]">Country</label>
+                    <select
+                      required
+                      value={editPlayerCountry}
+                      onChange={(e) => setEditPlayerCountry(e.target.value)}
+                      className="voxel-input w-full px-3 py-2"
+                    >
+                      {!ALL_COUNTRIES.some((c) => c.name === editPlayerCountry) && editPlayerCountry && (
+                        <option value={editPlayerCountry}>{editPlayerCountry}</option>
+                      )}
+                      {ALL_COUNTRIES.map((c) => (
+                        <option key={c.code} value={c.name}>
+                          {c.flag} {c.name}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                  <div className="space-y-1">
+                    <label className="block font-semibold text-[#CBD5E1]">Server Code</label>
+                    <input
+                      type="text"
+                      required
+                      minLength={3}
+                      maxLength={32}
+                      value={editPlayerServerCode}
+                      onChange={(e) => setEditPlayerServerCode(e.target.value.toUpperCase())}
+                      className="voxel-input w-full px-3 py-2 font-mono text-[#FFB703]"
+                    />
+                  </div>
+                  <div className="space-y-1 sm:col-span-2">
+                    <label className="block font-semibold text-[#CBD5E1]">
+                      Reset Password <span className="text-[#788591] font-normal">(optional, min 6 chars)</span>
+                    </label>
+                    <input
+                      type="password"
+                      minLength={6}
+                      maxLength={128}
+                      value={editPlayerNewPassword}
+                      onChange={(e) => setEditPlayerNewPassword(e.target.value)}
+                      placeholder="Leave blank to keep existing password"
+                      className="voxel-input w-full px-3 py-2"
+                    />
+                  </div>
+                </div>
+
+                <div className="flex justify-end gap-2 pt-2">
+                  <button
+                    type="button"
+                    onClick={() => setEditPlayerTarget(null)}
+                    className="voxel-btn-slate px-4 py-2 text-xs font-semibold cursor-pointer"
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="submit"
+                    disabled={savingPlayerEdit}
+                    className="voxel-btn-emerald px-5 py-2 text-xs font-bold cursor-pointer disabled:opacity-50"
+                  >
+                    {savingPlayerEdit ? 'Saving...' : 'Save Changes'}
+                  </button>
+                </div>
+              </form>
+            </div>
+          )}
 
           {banTarget && (
             <div className="fixed inset-0 z-50 bg-black/80 flex items-center justify-center p-4">

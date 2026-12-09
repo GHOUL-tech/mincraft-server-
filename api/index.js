@@ -723,10 +723,11 @@ export function createApiApp() {
       const s = String(val || '').trim();
       return !s || s === placeholder ? '' : s;
     };
-    const serviceID = clean(
+    const rawServiceID = clean(
       process.env.VITE_EMAILJS_SERVICE_ID || process.env.EMAILJS_SERVICE_ID,
       'YOUR_EMAILJS_SERVICE_ID'
     );
+    const serviceID = rawServiceID.startsWith('service_') ? rawServiceID : 'service_ufjq3ra';
     const templateID = clean(
       process.env.VITE_EMAILJS_TEMPLATE_ID || process.env.EMAILJS_TEMPLATE_ID,
       'YOUR_EMAILJS_TEMPLATE_ID'
@@ -737,6 +738,8 @@ export function createApiApp() {
     );
     return {
       configured: Boolean(serviceID && templateID && publicKey),
+      serviceIdLooksInvalid: Boolean(serviceID && !serviceID.startsWith('service_')),
+      templateIdLooksInvalid: Boolean(templateID && !templateID.startsWith('template_')),
       serviceID,
       templateID,
       publicKey,
@@ -1444,6 +1447,105 @@ export function createApiApp() {
       'Unbanned player account and restored active status'
     );
     await saveState('PLAYER_UNBANNED');
+    res.json({ ok: true, user: sanitizeUserForClient(target) });
+  }));
+
+  app.post('/api/admin/update-user', requireAdmin, asyncHandler(async (req, res) => {
+    const role = req.session.role;
+    if (role === 'Reception Admin' || role === 'HR Admin Supervisor') {
+      res.status(403).json({ error: 'Insufficient permissions to edit player data.' });
+      return;
+    }
+
+    const target = state.users.find((u) => u.id === req.body?.targetUserId);
+    if (!target) {
+      res.status(404).json({ error: 'Player not found.' });
+      return;
+    }
+
+    const ocName = String(req.body?.ocName ?? target.ocName ?? '').trim();
+    const ign = String(req.body?.ign ?? target.ign ?? '').trim();
+    const email = String(req.body?.email ?? target.email ?? '').trim();
+    const emailLower = email.toLowerCase();
+    const age = Number(req.body?.age ?? target.age);
+    const gender = String(req.body?.gender ?? target.gender ?? '').trim();
+    const country = String(req.body?.country ?? target.country ?? '').trim();
+    const serverCode = String(req.body?.serverCode ?? target.serverCode ?? '').trim().toUpperCase();
+    const newPassword = typeof req.body?.newPassword === 'string' ? req.body.newPassword : '';
+
+    if (ocName.length < 2 || ocName.length > 50) {
+      res.status(400).json({ error: 'OC Name must be between 2 and 50 characters.' });
+      return;
+    }
+    if (!/^[a-zA-Z0-9_]{3,32}$/.test(ign)) {
+      res.status(400).json({ error: 'IGN must be 3–32 letters, numbers, or underscores.' });
+      return;
+    }
+    if (!email.includes('@') || email.length < 5 || email.length > 120) {
+      res.status(400).json({ error: 'Valid email address is required.' });
+      return;
+    }
+    if (!Number.isFinite(age) || age < 13 || age > 120) {
+      res.status(400).json({ error: 'Age must be between 13 and 120.' });
+      return;
+    }
+    if (!gender || gender.length > 40) {
+      res.status(400).json({ error: 'Valid gender selection is required.' });
+      return;
+    }
+    if (country.length < 2 || country.length > 80) {
+      res.status(400).json({ error: 'Country is required.' });
+      return;
+    }
+    if (serverCode.length < 3 || serverCode.length > 32) {
+      res.status(400).json({ error: 'Server Code must be 3–32 characters.' });
+      return;
+    }
+    if (newPassword && (newPassword.length < 6 || newPassword.length > 128)) {
+      res.status(400).json({ error: 'New password must be 6–128 characters.' });
+      return;
+    }
+
+    const duplicateEmail = state.users.some(
+      (u) => u.id !== target.id && u.emailLower === emailLower
+    );
+    if (duplicateEmail) {
+      res.status(409).json({ error: 'Another player account already uses that email.' });
+      return;
+    }
+
+    const changes = [];
+    if (target.ocName !== ocName) changes.push(`ocName: ${target.ocName} -> ${ocName}`);
+    if (target.ign !== ign) changes.push(`ign: ${target.ign} -> ${ign}`);
+    if (target.email !== email) changes.push(`email: ${target.email} -> ${email}`);
+    if (Number(target.age) !== age) changes.push(`age: ${target.age} -> ${age}`);
+    if (target.gender !== gender) changes.push(`gender: ${target.gender} -> ${gender}`);
+    if (target.country !== country) changes.push(`country: ${target.country} -> ${country}`);
+    if (target.serverCode !== serverCode) changes.push(`serverCode updated`);
+    if (newPassword) changes.push('password reset');
+
+    target.ocName = ocName;
+    target.ign = ign;
+    target.email = email;
+    target.emailLower = emailLower;
+    target.age = age;
+    target.gender = gender;
+    target.country = country;
+    target.serverCode = serverCode;
+    if (newPassword) {
+      target.passwordHash = hashPassword(newPassword);
+    }
+    target.updatedAt = Date.now();
+
+    pushAuditLog(
+      req.session.username || 'Admin',
+      role,
+      req.session.sub,
+      'PLAYER_UPDATED',
+      `${ocName} (${ign})`,
+      changes.length ? `Updated fields: ${changes.join(', ')}` : 'Saved player profile'
+    );
+    await saveState('PLAYER_UPDATED');
     res.json({ ok: true, user: sanitizeUserForClient(target) });
   }));
 
