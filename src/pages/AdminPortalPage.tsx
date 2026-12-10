@@ -198,6 +198,10 @@ export function AdminPortalPage() {
   const [connectingGoogle, setConnectingGoogle] = useState(false);
   const [syncStatus, setSyncStatus] = useState<SyncStatus | null>(null);
   const [emailConfigStatus, setEmailConfigStatus] = useState<EmailJSConfigStatus | null>(null);
+  const [emailServiceInput, setEmailServiceInput] = useState('service_ufjq3ra');
+  const [emailTemplateInput, setEmailTemplateInput] = useState('');
+  const [emailPublicKeyInput, setEmailPublicKeyInput] = useState('');
+  const [savingEmailConfig, setSavingEmailConfig] = useState(false);
   const [emailIssueBanner, setEmailIssueBanner] = useState<string>('');
   const [resendingEmailId, setResendingEmailId] = useState<string | null>(null);
 
@@ -304,7 +308,11 @@ export function AdminPortalPage() {
     if (!authToken || !adminProfile || !isAdminSessionActive) return;
     void loadDashboard();
     void fetchEmailJSConfigStatus(authToken).then((status) => {
-      if (status) setEmailConfigStatus(status);
+      if (status) {
+        setEmailConfigStatus(status);
+        if (status.serviceID) setEmailServiceInput(status.serviceID);
+        if (status.templateID) setEmailTemplateInput(status.templateID);
+      }
     });
     const timer = setInterval(() => {
       void loadDashboard();
@@ -312,36 +320,70 @@ export function AdminPortalPage() {
     return () => clearInterval(timer);
   }, [authToken, adminProfile, isAdminSessionActive, loadDashboard]);
 
-  // Automatically sync backend state -> Firebase Firestore when already connected
+  // 1st Data Server (Firebase) <-> Backend <-> 2nd Data Server (Google Sheets) auto-reconciliation
   useEffect(() => {
     if (
       autoFirebaseSyncedRef.current ||
       !isSuperAdmin ||
       !firebaseUser ||
-      !syncStatus ||
-      (usersList.length === 0 && pendingUsers.length === 0 && newsList.length === 0)
+      !authToken ||
+      !syncStatus
     ) {
       return;
     }
     autoFirebaseSyncedRef.current = true;
-    void syncFullStateToFirebase({
-      serverConfigPublic,
-      serverConfigPrivate,
-      users: usersList,
-      pendingUsers,
-      news: newsList,
-    }).catch(() => {
-      // Non-blocking background mirror
-    });
+    void (async () => {
+      try {
+        const pulled = await pullRecordsFromFirebase();
+        const importRes = await fetch('/api/admin/import-firebase', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${authToken}`,
+          },
+          body: JSON.stringify(pulled),
+        });
+        if (importRes.ok) {
+          const imported = await parseJsonResponse<{ importedCount?: number }>(importRes);
+          if (imported.importedCount && imported.importedCount > 0) {
+            await refreshPublicData();
+            await loadDashboard();
+          }
+        }
+      } catch {
+        // Non-blocking pull from Firebase First
+      }
+
+      if (usersList.length > 0 || pendingUsers.length > 0 || newsList.length > 0 || communityPosts.length > 0) {
+        try {
+          await syncFullStateToFirebase({
+            serverConfigPublic,
+            serverConfigPrivate,
+            users: usersList,
+            pendingUsers,
+            news: newsList,
+            communityPosts,
+            admins: adminsList,
+          });
+        } catch {
+          // Non-blocking background sync to Firebase
+        }
+      }
+    })();
   }, [
     isSuperAdmin,
     firebaseUser,
+    authToken,
     syncStatus,
     usersList,
     pendingUsers,
     newsList,
+    communityPosts,
+    adminsList,
     serverConfigPublic,
     serverConfigPrivate,
+    refreshPublicData,
+    loadDashboard,
   ]);
 
   const loadThreadMessages = useCallback(async () => {
@@ -1178,6 +1220,43 @@ export function AdminPortalPage() {
     }
   };
 
+  const handleSaveEmailJsConfig = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!isSuperAdmin || savingEmailConfig) return;
+    setSavingEmailConfig(true);
+    try {
+      const res = await fetch('/api/admin/emailjs-config', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${authToken}`,
+        },
+        body: JSON.stringify({
+          serviceID: emailServiceInput.trim(),
+          templateID: emailTemplateInput.trim(),
+          publicKey: emailPublicKeyInput.trim(),
+        }),
+      });
+      const data = await parseJsonResponse<{
+        ok?: boolean;
+        status?: EmailJSConfigStatus;
+        error?: string;
+      }>(res);
+      if (!res.ok || !data.ok || !data.status) {
+        throw new Error(data.error || 'Failed to save EmailJS settings.');
+      }
+      setEmailConfigStatus(data.status);
+      setEmailPublicKeyInput('');
+      setEmailIssueBanner('');
+      await loadDashboard();
+      notify('EmailJS credentials saved to backend & Google Sheets Data Server!');
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'Failed to save EmailJS configuration.');
+    } finally {
+      setSavingEmailConfig(false);
+    }
+  };
+
   const handleConnectGoogleFirebase = async () => {
     if (connectingGoogle) return;
     setConnectingGoogle(true);
@@ -1199,8 +1278,10 @@ export function AdminPortalPage() {
         users: usersList,
         pendingUsers,
         news: newsList,
+        communityPosts,
+        admins: adminsList,
       });
-      notify(`Synced ${res.syncedCount} record(s) directly to Firebase Firestore.`);
+      notify(`Synced ${res.syncedCount} record(s) directly to Firebase Firestore (1st Data Server).`);
     } catch (err) {
       notify(err instanceof Error ? err.message : 'Firebase Firestore sync error.');
     } finally {
@@ -1789,7 +1870,7 @@ export function AdminPortalPage() {
                 <div className="flex items-center gap-2">
                   <Database className="w-5 h-5 text-[#FFB703]" />
                   <h2 className="font-pixel text-base text-white">
-                    Data Servers &amp; Backup Center (Google Sheets + Firebase)
+                    Data Servers &amp; Backup Center (1st: Firebase · 2nd: Google Sheets)
                   </h2>
                 </div>
                 <span className="text-xs font-mono text-[#9AA6B2]">
@@ -1801,12 +1882,67 @@ export function AdminPortalPage() {
               </div>
 
               <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
-                {/* Google Sheets Data Server Card */}
-                <div className="bg-[#14171A] border border-[#262B31] p-4 space-y-3">
+                {/* 1st Data Server: Firebase Firestore (Primary) */}
+                <div className="bg-[#14171A] border border-[#FFB703]/35 p-4 space-y-3">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-xs font-bold text-white flex items-center gap-1.5">
+                      <Cloud className="w-4 h-4 text-[#FFB703]" />
+                      1st Data Server · Firebase
+                    </span>
+                    <span
+                      className={`text-[11px] font-mono px-2 py-0.5 border ${
+                        firebaseUser
+                          ? 'bg-[#38B000]/15 text-[#66E32B] border-[#38B000]/40'
+                          : 'bg-[#FFB703]/15 text-[#FFE082] border-[#FFB703]/40'
+                      }`}
+                    >
+                      {firebaseUser ? 'PRIMARY LIVE' : 'CONNECT GOOGLE'}
+                    </span>
+                  </div>
+                  <p className="text-xs text-[#9AA6B2]">
+                    {firebaseUser
+                      ? `Connected as ${firebaseUser.email || firebaseUser.uid} — primary database auto-syncing with Google Sheets.`
+                      : 'Primary Firestore database. Connect Google to sync protected collections & mirror live changes to Google Sheets.'}
+                  </p>
+                  <div className="flex flex-wrap gap-2 pt-1">
+                    {!firebaseUser && (
+                      <button
+                        type="button"
+                        disabled={connectingGoogle}
+                        onClick={() => void handleConnectGoogleFirebase()}
+                        className="voxel-btn-gold px-3 py-1.5 text-xs font-bold inline-flex items-center gap-1 cursor-pointer disabled:opacity-60"
+                      >
+                        <Cloud className="w-3.5 h-3.5" />
+                        {connectingGoogle ? 'Connecting...' : 'Connect Google'}
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      disabled={syncingFirebase || !firebaseUser}
+                      onClick={() => void handleBackupToFirebase()}
+                      className="voxel-btn-emerald px-3 py-1.5 text-xs font-bold inline-flex items-center gap-1 cursor-pointer disabled:opacity-50"
+                    >
+                      <Upload className="w-3.5 h-3.5" />
+                      {syncingFirebase ? 'Syncing...' : 'Push to Firebase'}
+                    </button>
+                    <button
+                      type="button"
+                      disabled={importingFirebase || !firebaseUser}
+                      onClick={() => void handleImportFromFirebase()}
+                      className="voxel-btn-slate px-3 py-1.5 text-xs font-bold inline-flex items-center gap-1 cursor-pointer disabled:opacity-50"
+                    >
+                      <Download className="w-3.5 h-3.5" />
+                      {importingFirebase ? 'Pulling...' : 'Pull from Firebase'}
+                    </button>
+                  </div>
+                </div>
+
+                {/* 2nd Data Server: Google Sheets (Apps Script) */}
+                <div className="bg-[#14171A] border border-[#38B000]/35 p-4 space-y-3">
                   <div className="flex items-center justify-between gap-2">
                     <span className="text-xs font-bold text-white flex items-center gap-1.5">
                       <Database className="w-4 h-4 text-[#38B000]" />
-                      Google Sheets Data Server
+                      2nd Data Server · Sheets
                     </span>
                     <span
                       className={`text-[11px] font-mono px-2 py-0.5 border ${
@@ -1821,7 +1957,7 @@ export function AdminPortalPage() {
                     </span>
                   </div>
                   <p className="text-xs text-[#9AA6B2]">
-                    Auto-syncs every change and restores on cold start when Apps Script is updated.
+                    Secondary full data server &amp; failover. Auto-saves every write and restores automatically on cold start (no Google login needed).
                   </p>
                   {syncStatus?.sheetsError && (
                     <p className="text-[11px] text-[#FCA5A5] bg-[#DC2626]/10 border border-[#DC2626]/40 p-2 break-words">
@@ -1841,7 +1977,7 @@ export function AdminPortalPage() {
                       className="voxel-btn-gold px-3 py-1.5 text-xs font-bold inline-flex items-center gap-1 cursor-pointer disabled:opacity-60"
                     >
                       <Upload className="w-3.5 h-3.5" />
-                      {backingUpSheets ? 'Pushing...' : 'Push Backup'}
+                      {backingUpSheets ? 'Pushing...' : 'Push to Sheets'}
                     </button>
                     <button
                       type="button"
@@ -1894,61 +2030,6 @@ export function AdminPortalPage() {
                   </form>
                 </div>
 
-                {/* Firebase Firestore Card */}
-                <div className="bg-[#14171A] border border-[#262B31] p-4 space-y-3">
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="text-xs font-bold text-white flex items-center gap-1.5">
-                      <Cloud className="w-4 h-4 text-[#FFB703]" />
-                      Firebase Firestore Sync
-                    </span>
-                    <span
-                      className={`text-[11px] font-mono px-2 py-0.5 border ${
-                        firebaseUser
-                          ? 'bg-[#38B000]/15 text-[#66E32B] border-[#38B000]/40'
-                          : 'bg-[#FFB703]/15 text-[#FFE082] border-[#FFB703]/40'
-                      }`}
-                    >
-                      {firebaseUser ? 'CONNECTED' : 'AUTH NEEDED'}
-                    </span>
-                  </div>
-                  <p className="text-xs text-[#9AA6B2]">
-                    {firebaseUser
-                      ? `Connected as ${firebaseUser.email || firebaseUser.uid} — auto-syncing changes.`
-                      : 'Optional cloud mirror. Google Sheets + Backend already auto-connect & auto-save on Vercel without Google Sign-In.'}
-                  </p>
-                  <div className="flex flex-wrap gap-2 pt-1">
-                    {!firebaseUser && (
-                      <button
-                        type="button"
-                        disabled={connectingGoogle}
-                        onClick={() => void handleConnectGoogleFirebase()}
-                        className="voxel-btn-gold px-3 py-1.5 text-xs font-bold inline-flex items-center gap-1 cursor-pointer disabled:opacity-60"
-                      >
-                        <Cloud className="w-3.5 h-3.5" />
-                        {connectingGoogle ? 'Connecting...' : 'Connect Google'}
-                      </button>
-                    )}
-                    <button
-                      type="button"
-                      disabled={syncingFirebase || !firebaseUser}
-                      onClick={() => void handleBackupToFirebase()}
-                      className="voxel-btn-emerald px-3 py-1.5 text-xs font-bold inline-flex items-center gap-1 cursor-pointer disabled:opacity-50"
-                    >
-                      <Upload className="w-3.5 h-3.5" />
-                      {syncingFirebase ? 'Syncing...' : 'Push to Firebase'}
-                    </button>
-                    <button
-                      type="button"
-                      disabled={importingFirebase || !firebaseUser}
-                      onClick={() => void handleImportFromFirebase()}
-                      className="voxel-btn-slate px-3 py-1.5 text-xs font-bold inline-flex items-center gap-1 cursor-pointer disabled:opacity-50"
-                    >
-                      <Download className="w-3.5 h-3.5" />
-                      {importingFirebase ? 'Importing...' : 'Import from Firebase'}
-                    </button>
-                  </div>
-                </div>
-
                 {/* Server KV Storage Card */}
                 <div className="bg-[#14171A] border border-[#262B31] p-4 space-y-3">
                   <div className="flex items-center justify-between gap-2">
@@ -1984,6 +2065,69 @@ export function AdminPortalPage() {
                   )}
                 </div>
               </div>
+
+              {/* EmailJS & Vercel Environment Variable Configuration */}
+              <div className="bg-[#14171A] border border-[#262B31] p-4 space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="text-xs font-bold text-white flex items-center gap-1.5">
+                    <Mail className="w-4 h-4 text-[#FFB703]" />
+                    EmailJS Delivery &amp; Vercel Auto-Hosting Config
+                  </span>
+                  <span
+                    className={`text-[11px] font-mono px-2 py-0.5 border ${
+                      emailConfigStatus?.configured
+                        ? 'bg-[#38B000]/15 text-[#66E32B] border-[#38B000]/40'
+                        : 'bg-[#FFB703]/15 text-[#FFE082] border-[#FFB703]/40'
+                    }`}
+                  >
+                    {emailConfigStatus?.configured ? 'EMAILJS READY' : 'NEEDS SETUP'}
+                  </span>
+                </div>
+                <p className="text-xs text-[#9AA6B2]">
+                  Secrets stored in AI Studio do not transfer automatically when uploading to Vercel. Either add{' '}
+                  <code className="text-[#CBD5E1]">GOOGLE_SHEETS_APP_SCRIPT_URL</code>,{' '}
+                  <code className="text-[#CBD5E1]">EMAILJS_SERVICE_ID</code>,{' '}
+                  <code className="text-[#CBD5E1]">EMAILJS_TEMPLATE_ID</code>, and{' '}
+                  <code className="text-[#CBD5E1]">EMAILJS_PUBLIC_KEY</code> in{' '}
+                  <strong>Vercel → Settings → Environment Variables</strong>, or save EmailJS below to persist it in Google Sheets.
+                </p>
+                <form onSubmit={handleSaveEmailJsConfig} className="grid grid-cols-1 md:grid-cols-4 gap-2 pt-1">
+                  <input
+                    type="text"
+                    value={emailServiceInput}
+                    onChange={(e) => setEmailServiceInput(e.target.value)}
+                    placeholder="service_xxxxxxx"
+                    aria-label="EmailJS Service ID"
+                    className="voxel-input px-2.5 py-1.5 text-xs font-mono"
+                    required
+                  />
+                  <input
+                    type="text"
+                    value={emailTemplateInput}
+                    onChange={(e) => setEmailTemplateInput(e.target.value)}
+                    placeholder="template_xxxxxxx"
+                    aria-label="EmailJS Template ID"
+                    className="voxel-input px-2.5 py-1.5 text-xs font-mono"
+                    required
+                  />
+                  <input
+                    type="text"
+                    value={emailPublicKeyInput}
+                    onChange={(e) => setEmailPublicKeyInput(e.target.value)}
+                    placeholder={emailConfigStatus?.configured ? 'New Public Key (to update)' : 'EmailJS Public Key'}
+                    aria-label="EmailJS Public Key"
+                    className="voxel-input px-2.5 py-1.5 text-xs font-mono"
+                    required
+                  />
+                  <button
+                    type="submit"
+                    disabled={savingEmailConfig}
+                    className="voxel-btn-emerald px-3 py-1.5 text-xs font-bold cursor-pointer disabled:opacity-60"
+                  >
+                    {savingEmailConfig ? 'Saving...' : 'Save EmailJS Config'}
+                  </button>
+                </form>
+              </div>
             </div>
           )}
         </div>
@@ -2000,9 +2144,51 @@ export function AdminPortalPage() {
           </div>
 
           {emailConfigStatus && !emailConfigStatus.configured && (
-            <div className="p-3.5 bg-[#FFB703]/10 border border-[#FFB703]/50 text-xs text-[#FFE082]">
-              EmailJS is not configured yet. Add <strong>EMAILJS_SERVICE_ID</strong>,{' '}
-              <strong>EMAILJS_TEMPLATE_ID</strong>, and <strong>EMAILJS_PUBLIC_KEY</strong> to Secrets / Environment Variables.
+            <div className="p-4 bg-[#FFB703]/10 border border-[#FFB703]/50 text-xs text-[#FFE082] space-y-3">
+              <div>
+                <strong>EmailJS is not configured on this host yet.</strong> AI Studio Secrets do not copy over when deploying to Vercel. Add{' '}
+                <strong>EMAILJS_SERVICE_ID</strong>, <strong>EMAILJS_TEMPLATE_ID</strong>, and{' '}
+                <strong>EMAILJS_PUBLIC_KEY</strong> (plus <strong>GOOGLE_SHEETS_APP_SCRIPT_URL</strong>) to Vercel Environment Variables
+                {isSuperAdmin ? ', or save your EmailJS IDs right here:' : '.'}
+              </div>
+              {isSuperAdmin && (
+                <form onSubmit={handleSaveEmailJsConfig} className="grid grid-cols-1 sm:grid-cols-4 gap-2">
+                  <input
+                    type="text"
+                    value={emailServiceInput}
+                    onChange={(e) => setEmailServiceInput(e.target.value)}
+                    placeholder="service_xxxxxxx"
+                    aria-label="EmailJS Service ID"
+                    className="voxel-input px-2.5 py-1.5 text-xs font-mono text-white"
+                    required
+                  />
+                  <input
+                    type="text"
+                    value={emailTemplateInput}
+                    onChange={(e) => setEmailTemplateInput(e.target.value)}
+                    placeholder="template_xxxxxxx"
+                    aria-label="EmailJS Template ID"
+                    className="voxel-input px-2.5 py-1.5 text-xs font-mono text-white"
+                    required
+                  />
+                  <input
+                    type="text"
+                    value={emailPublicKeyInput}
+                    onChange={(e) => setEmailPublicKeyInput(e.target.value)}
+                    placeholder="EmailJS Public Key"
+                    aria-label="EmailJS Public Key"
+                    className="voxel-input px-2.5 py-1.5 text-xs font-mono text-white"
+                    required
+                  />
+                  <button
+                    type="submit"
+                    disabled={savingEmailConfig}
+                    className="voxel-btn-emerald px-3 py-1.5 text-xs font-bold cursor-pointer disabled:opacity-60"
+                  >
+                    {savingEmailConfig ? 'Saving...' : 'Save EmailJS'}
+                  </button>
+                </form>
+              )}
             </div>
           )}
 

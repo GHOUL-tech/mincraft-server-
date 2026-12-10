@@ -3,6 +3,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 
 const IS_SERVERLESS = Boolean(
   process.env.VERCEL || process.env.AWS_LAMBDA_FUNCTION_NAME || process.env.NETLIFY
@@ -67,6 +68,123 @@ function getConfiguredSheetsUrl() {
     validateAppsScriptUrl(process.env.GOOGLE_SHEETS_APP_SCRIPT_URL) ||
     SHEETS_APP_SCRIPT_URL
   );
+}
+
+function loadFirebaseAppletConfig() {
+  try {
+    const __filename = fileURLToPath(import.meta.url);
+    const __dirname = path.dirname(__filename);
+    const candidates = [
+      path.resolve(process.cwd(), 'firebase-applet-config.json'),
+      path.resolve(__dirname, '..', 'firebase-applet-config.json'),
+    ];
+    const found = candidates.find((p) => fs.existsSync(p));
+    if (!found) return null;
+    const parsed = JSON.parse(fs.readFileSync(found, 'utf8'));
+    if (parsed?.projectId && parsed?.firestoreDatabaseId) {
+      return parsed;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+const FIREBASE_APPLET_CONFIG = loadFirebaseAppletConfig();
+
+function decodeFirestoreValue(val) {
+  if (!val || typeof val !== 'object') return undefined;
+  if ('stringValue' in val) return String(val.stringValue);
+  if ('booleanValue' in val) return Boolean(val.booleanValue);
+  if ('integerValue' in val) return Number(val.integerValue);
+  if ('doubleValue' in val) return Number(val.doubleValue);
+  if ('timestampValue' in val) {
+    const ms = Date.parse(String(val.timestampValue));
+    return Number.isFinite(ms) ? ms : Date.now();
+  }
+  if ('nullValue' in val) return null;
+  if ('arrayValue' in val) {
+    return Array.isArray(val.arrayValue?.values)
+      ? val.arrayValue.values.map(decodeFirestoreValue)
+      : [];
+  }
+  if ('mapValue' in val) {
+    const out = {};
+    const fields = val.mapValue?.fields || {};
+    for (const [k, v] of Object.entries(fields)) {
+      out[k] = decodeFirestoreValue(v);
+    }
+    return out;
+  }
+  return undefined;
+}
+
+function decodeFirestoreDoc(docObj) {
+  const name = String(docObj?.name || '');
+  const id = name.split('/').pop() || '';
+  const out = { id };
+  const fields = docObj?.fields || {};
+  for (const [k, v] of Object.entries(fields)) {
+    out[k] = decodeFirestoreValue(v);
+  }
+  return out;
+}
+
+async function fetchPublicRecordsFromFirebaseRest() {
+  if (!FIREBASE_APPLET_CONFIG) return null;
+  const { projectId, firestoreDatabaseId, apiKey } = FIREBASE_APPLET_CONFIG;
+  const base = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(projectId)}/databases/${encodeURIComponent(firestoreDatabaseId)}/documents`;
+  const keyQs = apiKey ? `?key=${encodeURIComponent(apiKey)}` : '';
+
+  const result = { serverConfigPublic: null, news: [], communityPosts: [] };
+
+  try {
+    const pubRes = await fetch(`${base}/server_config/public${keyQs}`, {
+      signal: AbortSignal.timeout(5000),
+    });
+    if (pubRes.ok) {
+      const pubJson = await pubRes.json().catch(() => null);
+      if (pubJson?.fields) {
+        const decoded = decodeFirestoreDoc(pubJson);
+        delete decoded.id;
+        result.serverConfigPublic = decoded;
+      }
+    }
+  } catch {
+    // Non-blocking Firebase REST read
+  }
+
+  try {
+    const newsRes = await fetch(`${base}/news${apiKey ? `?pageSize=50&key=${encodeURIComponent(apiKey)}` : '?pageSize=50'}`, {
+      signal: AbortSignal.timeout(5000),
+    });
+    if (newsRes.ok) {
+      const newsJson = await newsRes.json().catch(() => null);
+      if (Array.isArray(newsJson?.documents)) {
+        result.news = newsJson.documents.map(decodeFirestoreDoc).filter((x) => x.id && x.title);
+      }
+    }
+  } catch {
+    // Non-blocking
+  }
+
+  try {
+    const postsRes = await fetch(`${base}/community_posts${apiKey ? `?pageSize=50&key=${encodeURIComponent(apiKey)}` : '?pageSize=50'}`, {
+      signal: AbortSignal.timeout(5000),
+    });
+    if (postsRes.ok) {
+      const postsJson = await postsRes.json().catch(() => null);
+      if (Array.isArray(postsJson?.documents)) {
+        result.communityPosts = postsJson.documents
+          .map((d) => ({ ...decodeFirestoreDoc(d), likesBy: [] }))
+          .filter((x) => x.id && x.imageUrl);
+      }
+    }
+  } catch {
+    // Non-blocking
+  }
+
+  return result;
 }
 
 const DEFAULT_SUPER_ADMIN_ID = (process.env.SUPER_ADMIN_ID || 'Rahin').trim();
@@ -198,6 +316,11 @@ function createInitialState() {
     auditLogs: [],
     uploadedImages: {},
     sheetsAppScriptUrlOverride: '',
+    emailjsConfigOverride: {
+      serviceID: '',
+      templateID: '',
+      publicKey: '',
+    },
   };
 }
 
@@ -229,6 +352,12 @@ function mergeParsedState(parsed) {
     ...parsed,
     admins: Array.isArray(parsed?.admins) && parsed.admins.length > 0 ? parsed.admins : initial.admins,
     uploadedImages: parsed?.uploadedImages || {},
+    emailjsConfigOverride: {
+      ...initial.emailjsConfigOverride,
+      ...(parsed?.emailjsConfigOverride && typeof parsed.emailjsConfigOverride === 'object'
+        ? parsed.emailjsConfigOverride
+        : {}),
+    },
   };
   merged.stateVersion = computeLocalDataVersion(merged);
   return merged;
@@ -382,7 +511,7 @@ async function syncStateFromKv() {
         }
       }
 
-      // Auto-hydrate from Google Sheets Data Server on cold start, and periodically refresh on serverless when KV is unavailable
+      // Auto-hydrate from 2nd Data Server (Google Sheets) & 1st Data Server (Firebase public REST) on cold start
       const configuredSheetsUrl = getConfiguredSheetsUrl();
       if (configuredSheetsUrl) {
         const shouldColdHydrate = !sheetsHydrated && !hasMeaningfulData(state);
@@ -394,11 +523,18 @@ async function syncStateFromKv() {
         if (shouldColdHydrate) {
           sheetsHydrated = true;
           lastSheetsPollAt = Date.now();
-          const pulled = await pullSnapshotFromGoogleSheets();
+          const [pulled, fbPublic] = await Promise.all([
+            pullSnapshotFromGoogleSheets(),
+            fetchPublicRecordsFromFirebaseRest(),
+          ]);
           if (pulled.ok && pulled.snapshot && hasMeaningfulData(pulled.snapshot)) {
             const prevOverride = state.sheetsAppScriptUrlOverride || '';
+            const prevEmailOverride = state.emailjsConfigOverride || {};
             const restored = mergeParsedState(pulled.snapshot);
             restored.sheetsAppScriptUrlOverride = prevOverride || restored.sheetsAppScriptUrlOverride || '';
+            if (!restored.emailjsConfigOverride?.templateID && prevEmailOverride?.templateID) {
+              restored.emailjsConfigOverride = { ...restored.emailjsConfigOverride, ...prevEmailOverride };
+            }
             restored.stateVersion = Math.max(Number(pulled.stateVersion || 0), restored.stateVersion || Date.now());
             state = restored;
             localSyncedVersion = restored.stateVersion;
@@ -418,6 +554,37 @@ async function syncStateFromKv() {
               }
             }
           }
+
+          // Also overlay newer/missing public records from 1st Data Server (Firebase Firestore)
+          if (fbPublic) {
+            let fbMerged = false;
+            if (
+              fbPublic.serverConfigPublic &&
+              Number(fbPublic.serverConfigPublic.updatedAt || 0) > Number(state.serverConfigPublic?.updatedAt || 0)
+            ) {
+              state.serverConfigPublic = { ...state.serverConfigPublic, ...fbPublic.serverConfigPublic };
+              fbMerged = true;
+            }
+            const existingNewsIds = new Set(state.news.map((n) => n.id));
+            for (const n of fbPublic.news) {
+              if (!existingNewsIds.has(n.id)) {
+                state.news.unshift(n);
+                existingNewsIds.add(n.id);
+                fbMerged = true;
+              }
+            }
+            const existingPostIds = new Set(state.communityPosts.map((p) => p.id));
+            for (const p of fbPublic.communityPosts) {
+              if (!existingPostIds.has(p.id)) {
+                state.communityPosts.unshift(p);
+                existingPostIds.add(p.id);
+                fbMerged = true;
+              }
+            }
+            if (fbMerged) {
+              writeStateToDisk(state);
+            }
+          }
         } else if (shouldPollRemote) {
           sheetsHydrated = true;
           lastSheetsPollAt = Date.now();
@@ -433,8 +600,12 @@ async function syncStateFromKv() {
               const pulled = await pullSnapshotFromGoogleSheets();
               if (pulled.ok && pulled.snapshot && hasMeaningfulData(pulled.snapshot)) {
                 const prevOverride = state.sheetsAppScriptUrlOverride || '';
+                const prevEmailOverride = state.emailjsConfigOverride || {};
                 const restored = mergeParsedState(pulled.snapshot);
                 restored.sheetsAppScriptUrlOverride = prevOverride || restored.sheetsAppScriptUrlOverride || '';
+                if (!restored.emailjsConfigOverride?.templateID && prevEmailOverride?.templateID) {
+                  restored.emailjsConfigOverride = { ...restored.emailjsConfigOverride, ...prevEmailOverride };
+                }
                 restored.stateVersion = Math.max(
                   Number(pulled.stateVersion || 0),
                   remoteVersion,
@@ -452,7 +623,25 @@ async function syncStateFromKv() {
           sheetsHydrated = true;
         }
       } else {
+        const shouldColdHydrateFbOnly = !sheetsHydrated && !hasMeaningfulData(state);
         sheetsHydrated = true;
+        if (shouldColdHydrateFbOnly) {
+          const fbPublic = await fetchPublicRecordsFromFirebaseRest();
+          if (fbPublic) {
+            if (fbPublic.serverConfigPublic) {
+              state.serverConfigPublic = { ...state.serverConfigPublic, ...fbPublic.serverConfigPublic };
+            }
+            const existingNewsIds = new Set(state.news.map((n) => n.id));
+            for (const n of fbPublic.news) {
+              if (!existingNewsIds.has(n.id)) state.news.unshift(n);
+            }
+            const existingPostIds = new Set(state.communityPosts.map((p) => p.id));
+            for (const p of fbPublic.communityPosts) {
+              if (!existingPostIds.has(p.id)) state.communityPosts.unshift(p);
+            }
+            writeStateToDisk(state);
+          }
+        }
       }
     } finally {
       kvSyncPromise = null;
@@ -466,6 +655,7 @@ export function buildSanitizedSheetsSnapshot(sourceState = state) {
     stateVersion: Number(sourceState?.stateVersion || 0),
     serverConfigPublic: sourceState?.serverConfigPublic || {},
     serverConfigPrivate: sourceState?.serverConfigPrivate || {},
+    emailjsConfigOverride: sourceState?.emailjsConfigOverride || {},
     pendingUsers: (sourceState?.pendingUsers || []).map((p) => {
       const copy = { ...p };
       delete copy.passwordHash;
@@ -482,11 +672,7 @@ export function buildSanitizedSheetsSnapshot(sourceState = state) {
       return copy;
     }),
     news: sourceState?.news || [],
-    communityPosts: (sourceState?.communityPosts || []).map((post) => {
-      const copy = { ...post };
-      delete copy.likesBy;
-      return copy;
-    }),
+    communityPosts: (sourceState?.communityPosts || []).map((post) => ({ ...post })),
     postComments: sourceState?.postComments || {},
     reports: sourceState?.reports || [],
     adminApplications: (sourceState?.adminApplications || []).map((app) => {
@@ -531,7 +717,17 @@ export async function pushSnapshotToGoogleSheets(
   }
 
   try {
-    const losslessCopy = { ...sourceState, uploadedImages: {}, sheetsAppScriptUrlOverride: '' };
+    // Keep up to 350 KB of serverless uploaded images inside lossless state so Vercel images survive cold starts
+    const safeImages = {};
+    let totalImageBytes = 0;
+    for (const [k, v] of Object.entries(sourceState?.uploadedImages || {})) {
+      const size = String(v?.base64 || '').length;
+      if (size > 0 && totalImageBytes + size <= 350000) {
+        safeImages[k] = v;
+        totalImageBytes += size;
+      }
+    }
+    const losslessCopy = { ...sourceState, uploadedImages: safeImages, sheetsAppScriptUrlOverride: '' };
     const payload = {
       action: 'push',
       secret: String(secret || '').trim(),
@@ -547,7 +743,7 @@ export async function pushSnapshotToGoogleSheets(
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
       redirect: 'follow',
-      signal: AbortSignal.timeout(25000),
+      signal: AbortSignal.timeout(forceOverwrite ? 18000 : IS_SERVERLESS ? 8000 : 18000),
     });
 
     const text = await res.text();
@@ -972,19 +1168,17 @@ export function createApiApp() {
       const s = String(val || '').trim();
       return !s || s === placeholder ? '' : s;
     };
-    const rawServiceID = clean(
-      process.env.VITE_EMAILJS_SERVICE_ID || process.env.EMAILJS_SERVICE_ID,
-      'YOUR_EMAILJS_SERVICE_ID'
-    );
+    const saved = state?.emailjsConfigOverride || {};
+    const rawServiceID =
+      clean(process.env.VITE_EMAILJS_SERVICE_ID || process.env.EMAILJS_SERVICE_ID, 'YOUR_EMAILJS_SERVICE_ID') ||
+      clean(saved.serviceID, 'YOUR_EMAILJS_SERVICE_ID');
     const serviceID = rawServiceID.startsWith('service_') ? rawServiceID : 'service_ufjq3ra';
-    const templateID = clean(
-      process.env.VITE_EMAILJS_TEMPLATE_ID || process.env.EMAILJS_TEMPLATE_ID,
-      'YOUR_EMAILJS_TEMPLATE_ID'
-    );
-    const publicKey = clean(
-      process.env.VITE_EMAILJS_PUBLIC_KEY || process.env.EMAILJS_PUBLIC_KEY,
-      'YOUR_EMAILJS_PUBLIC_KEY'
-    );
+    const templateID =
+      clean(process.env.VITE_EMAILJS_TEMPLATE_ID || process.env.EMAILJS_TEMPLATE_ID, 'YOUR_EMAILJS_TEMPLATE_ID') ||
+      clean(saved.templateID, 'YOUR_EMAILJS_TEMPLATE_ID');
+    const publicKey =
+      clean(process.env.VITE_EMAILJS_PUBLIC_KEY || process.env.EMAILJS_PUBLIC_KEY, 'YOUR_EMAILJS_PUBLIC_KEY') ||
+      clean(saved.publicKey, 'YOUR_EMAILJS_PUBLIC_KEY');
     return {
       configured: Boolean(serviceID && templateID && publicKey),
       serviceIdLooksInvalid: Boolean(serviceID && !serviceID.startsWith('service_')),
@@ -997,6 +1191,10 @@ export function createApiApp() {
 
   function getSyncStatusSnapshot() {
     return {
+      primaryServer: 'firebase',
+      secondaryServer: 'google_sheets',
+      firebaseProjectId: FIREBASE_APPLET_CONFIG?.projectId || '',
+      firebaseDatabaseId: FIREBASE_APPLET_CONFIG?.firestoreDatabaseId || '',
       kvEnabled: KV_ENABLED,
       kvStatus: KV_ENABLED ? lastKvStatus : KV_MISCONFIGURED_REASON ? 'error' : 'disabled',
       kvError: lastKvError,
@@ -1022,6 +1220,9 @@ export function createApiApp() {
     res.json({
       ok: true,
       service: 'the-lost-soles',
+      primaryServer: sync.primaryServer,
+      secondaryServer: sync.secondaryServer,
+      firebaseDatabaseId: sync.firebaseDatabaseId,
       serverless: IS_SERVERLESS,
       cloudSync: KV_ENABLED,
       kvStatus: sync.kvStatus,
@@ -1039,6 +1240,41 @@ export function createApiApp() {
   app.get('/api/admin/emailjs-config', requireAdmin, (_req, res) => {
     res.json(getRuntimeEmailJsConfig());
   });
+
+  app.post('/api/admin/emailjs-config', requireAdmin, asyncHandler(async (req, res) => {
+    if (req.session.role !== 'Super Admin') {
+      res.status(403).json({ error: 'Only Super Admin can save EmailJS configuration.' });
+      return;
+    }
+    const serviceID = String(req.body?.serviceID || '').trim();
+    const templateID = String(req.body?.templateID || '').trim();
+    const publicKey = String(req.body?.publicKey || '').trim();
+
+    if (!serviceID.startsWith('service_')) {
+      res.status(400).json({ error: 'EmailJS Service ID must start with "service_".' });
+      return;
+    }
+    if (!templateID.startsWith('template_')) {
+      res.status(400).json({ error: 'EmailJS Template ID must start with "template_".' });
+      return;
+    }
+    if (publicKey.length < 6) {
+      res.status(400).json({ error: 'EmailJS Public Key is required.' });
+      return;
+    }
+
+    state.emailjsConfigOverride = { serviceID, templateID, publicKey };
+    pushAuditLog(
+      req.session.username || 'Super Admin',
+      req.session.role,
+      req.session.sub,
+      'EMAILJS_CONFIG_UPDATED',
+      'EmailJS',
+      `Configured EmailJS (${serviceID} / ${templateID}) in backend & Sheets`
+    );
+    await saveState('EMAILJS_CONFIG_UPDATED');
+    res.json({ ok: true, status: getRuntimeEmailJsConfig() });
+  }));
 
   app.get('/api/public/bootstrap', (_req, res) => {
     res.json({
@@ -2467,8 +2703,12 @@ export function createApiApp() {
       return;
     }
     const prevOverride = state.sheetsAppScriptUrlOverride || '';
+    const prevEmailOverride = state.emailjsConfigOverride || {};
     const restored = mergeParsedState(pulled.snapshot);
     restored.sheetsAppScriptUrlOverride = prevOverride || restored.sheetsAppScriptUrlOverride || '';
+    if (!restored.emailjsConfigOverride?.templateID && prevEmailOverride?.templateID) {
+      restored.emailjsConfigOverride = { ...restored.emailjsConfigOverride, ...prevEmailOverride };
+    }
     restored.stateVersion = Math.max(Number(pulled.stateVersion || 0), restored.stateVersion || Date.now());
     state = restored;
     localSyncedVersion = state.stateVersion;
@@ -2492,6 +2732,20 @@ export function createApiApp() {
     const incoming = req.body || {};
     let importedCount = 0;
 
+    if (
+      incoming.serverConfigPublic &&
+      Number(incoming.serverConfigPublic.updatedAt || 0) > Number(state.serverConfigPublic?.updatedAt || 0)
+    ) {
+      state.serverConfigPublic = { ...state.serverConfigPublic, ...incoming.serverConfigPublic };
+      importedCount++;
+    }
+    if (
+      incoming.serverConfigPrivate &&
+      Number(incoming.serverConfigPrivate.updatedAt || 0) > Number(state.serverConfigPrivate?.updatedAt || 0)
+    ) {
+      state.serverConfigPrivate = { ...state.serverConfigPrivate, ...incoming.serverConfigPrivate };
+      importedCount++;
+    }
     if (Array.isArray(incoming.users)) {
       const existingIds = new Set(state.users.map((u) => u.id));
       for (const u of incoming.users) {
@@ -2526,8 +2780,18 @@ export function createApiApp() {
       const existingIds = new Set(state.communityPosts.map((c) => c.id));
       for (const c of incoming.communityPosts) {
         if (c?.id && !existingIds.has(c.id)) {
-          state.communityPosts.push(c);
+          state.communityPosts.push({ likesBy: [], ...c });
           existingIds.add(c.id);
+          importedCount++;
+        }
+      }
+    }
+    if (Array.isArray(incoming.admins)) {
+      const existingIds = new Set(state.admins.map((a) => a.adminId));
+      for (const a of incoming.admins) {
+        if (a?.adminId && a.adminId !== 'rahin' && !existingIds.has(a.adminId)) {
+          state.admins.push(a);
+          existingIds.add(a.adminId);
           importedCount++;
         }
       }
@@ -2552,8 +2816,14 @@ export function createApiApp() {
       res.status(403).json({ error: 'Only Super Admin can view the Apps Script source.' });
       return;
     }
-    const scriptPath = path.resolve(process.cwd(), 'google-apps-script', 'Code.gs');
-    if (!fs.existsSync(scriptPath)) {
+    const __filename = fileURLToPath(import.meta.url);
+    const __dirname = path.dirname(__filename);
+    const candidates = [
+      path.resolve(process.cwd(), 'google-apps-script', 'Code.gs'),
+      path.resolve(__dirname, '..', 'google-apps-script', 'Code.gs'),
+    ];
+    const scriptPath = candidates.find((p) => fs.existsSync(p));
+    if (!scriptPath) {
       res.status(404).json({ error: 'google-apps-script/Code.gs not found on server.' });
       return;
     }
@@ -2693,7 +2963,7 @@ export default function handler(req, res) {
     if (!cachedApp) {
       cachedApp = createApiApp();
     }
-    if (req.url && req.url.startsWith('/api/index')) {
+    if (req.url && req.url.includes('__path=')) {
       const urlObj = new URL(req.url, 'http://localhost');
       const originalPath = urlObj.searchParams.get('__path');
       if (originalPath) {

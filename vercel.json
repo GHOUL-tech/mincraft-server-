@@ -4,7 +4,7 @@
   "outputDirectory": "dist",
   "functions": {
     "api/index.js": {
-      "includeFiles": "google-apps-script/Code.gs"
+      "includeFiles": "{google-apps-script/Code.gs,firebase-applet-config.json}"
     }
   },
   "rewrites": [

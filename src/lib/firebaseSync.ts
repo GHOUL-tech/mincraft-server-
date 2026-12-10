@@ -3,6 +3,7 @@ import {
   collection,
   deleteDoc,
   doc,
+  getDoc,
   getDocs,
   increment,
   limit,
@@ -19,6 +20,7 @@ import {
   handleFirestoreError,
 } from './firebase';
 import type {
+  AdminAccount,
   CommunityPost,
   NewsPost,
   PendingUser,
@@ -28,9 +30,9 @@ import type {
 } from '../types';
 
 /**
- * Primary Firebase Firestore Mirror & Backup Helpers
+ * 1st (Primary) Data Server: Firebase Firestore Sync Helpers
  * Every write adheres strictly to firestore.rules field schemas and uses handleFirestoreError
- * on permission/operation failures when Firebase Auth is active.
+ * on authenticated permission/operation failures.
  */
 
 export async function savePendingRegistrationToFirebaseFirst(params: {
@@ -45,14 +47,14 @@ export async function savePendingRegistrationToFirebaseFirst(params: {
 }): Promise<boolean> {
   try {
     await setDoc(doc(db, 'pending_users', params.pendingId), {
-      ocName: params.ocName,
-      ign: params.ign,
-      email: params.email,
-      emailLower: params.email.toLowerCase(),
-      age: params.age,
-      gender: params.gender,
-      country: params.country,
-      passwordHash: params.passwordHash,
+      ocName: params.ocName.slice(0, 50),
+      ign: params.ign.slice(0, 32),
+      email: params.email.slice(0, 150),
+      emailLower: params.email.toLowerCase().slice(0, 150),
+      age: Math.min(120, Math.max(13, Number(params.age || 18))),
+      gender: params.gender.slice(0, 40),
+      country: params.country.slice(0, 80),
+      passwordHash: params.passwordHash.slice(0, 256),
       status: 'pending',
       createdAt: serverTimestamp(),
       updatedAt: serverTimestamp(),
@@ -82,37 +84,59 @@ export async function mirrorApproveUserToFirebaseFirst(params: {
 }): Promise<void> {
   if (!auth.currentUser) return;
   try {
+    const pendingRef = doc(db, 'pending_users', params.pendingId);
+    const pendingSnap = await getDoc(pendingRef);
+    const userRef = doc(db, 'users', params.user.id);
+    const userSnap = await getDoc(userRef);
+
     const batch = writeBatch(db);
-    batch.update(doc(db, 'pending_users', params.pendingId), {
-      status: 'approved',
-      reviewedBy: params.reviewedBy.slice(0, 80),
-      updatedAt: serverTimestamp(),
-    });
+    if (pendingSnap.exists() && pendingSnap.data()?.status === 'pending') {
+      batch.update(pendingRef, {
+        status: 'approved',
+        reviewedBy: params.reviewedBy.slice(0, 80),
+        updatedAt: serverTimestamp(),
+      });
+    }
+
     const safeHash =
       params.user.passwordHash && params.user.passwordHash.length >= 16
         ? params.user.passwordHash.slice(0, 256)
         : 'scrypt$synced_placeholder_hash_0000';
-    batch.set(doc(db, 'users', params.user.id), {
-      authUid: '',
-      ocName: params.user.ocName.slice(0, 50),
-      ign: params.user.ign.slice(0, 32),
-      email: params.user.email.slice(0, 150),
-      emailLower: params.user.email.toLowerCase().slice(0, 150),
-      age: params.user.age,
-      gender: params.user.gender.slice(0, 40),
-      country: params.user.country.slice(0, 80),
-      passwordHash: safeHash,
-      serverCode: params.user.serverCode.slice(0, 32),
-      serverIp: (params.user.serverIp || 'play.thelostsoles.net').slice(0, 120),
-      status: 'active',
-      banReason: '',
-      approvedBy: params.user.approvedBy.slice(0, 80),
-      createdAt: serverTimestamp(),
-      updatedAt: serverTimestamp(),
-    });
+
+    if (!userSnap.exists()) {
+      batch.set(userRef, {
+        authUid: '',
+        ocName: params.user.ocName.slice(0, 50),
+        ign: params.user.ign.slice(0, 32),
+        email: params.user.email.slice(0, 150),
+        emailLower: params.user.email.toLowerCase().slice(0, 150),
+        age: Math.min(120, Math.max(13, Number(params.user.age || 18))),
+        gender: params.user.gender.slice(0, 40),
+        country: params.user.country.slice(0, 80),
+        passwordHash: safeHash,
+        serverCode: params.user.serverCode.slice(0, 32),
+        serverIp: (params.user.serverIp || 'play.thelostsoles.net').slice(0, 120),
+        status: 'active',
+        banReason: '',
+        approvedBy: params.user.approvedBy.slice(0, 80),
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    } else {
+      batch.update(userRef, {
+        ocName: params.user.ocName.slice(0, 50),
+        ign: params.user.ign.slice(0, 32),
+        email: params.user.email.slice(0, 150),
+        emailLower: params.user.email.toLowerCase().slice(0, 150),
+        serverCode: params.user.serverCode.slice(0, 32),
+        serverIp: (params.user.serverIp || 'play.thelostsoles.net').slice(0, 120),
+        status: 'active',
+        updatedAt: serverTimestamp(),
+      });
+    }
     await batch.commit();
   } catch {
-    // Non-blocking when pending record originated solely on server or rule denies
+    // Non-blocking when signed-in admin lacks Firestore rule permission
   }
 }
 
@@ -122,7 +146,10 @@ export async function mirrorRejectUserToFirebaseFirst(
 ): Promise<void> {
   if (!auth.currentUser) return;
   try {
-    await updateDoc(doc(db, 'pending_users', pendingId), {
+    const pendingRef = doc(db, 'pending_users', pendingId);
+    const pendingSnap = await getDoc(pendingRef);
+    if (!pendingSnap.exists() || pendingSnap.data()?.status !== 'pending') return;
+    await updateDoc(pendingRef, {
       status: 'rejected',
       reviewedBy: reviewedBy.slice(0, 80),
       updatedAt: serverTimestamp(),
@@ -150,7 +177,7 @@ export async function mirrorUpdateUserToFirebaseFirst(user: {
       ign: user.ign.slice(0, 32),
       email: user.email.slice(0, 150),
       emailLower: user.email.toLowerCase().slice(0, 150),
-      age: user.age,
+      age: Math.min(120, Math.max(13, Number(user.age || 18))),
       gender: user.gender.slice(0, 40),
       country: user.country.slice(0, 80),
       serverCode: user.serverCode.slice(0, 32),
@@ -199,13 +226,13 @@ export async function mirrorCommunityPostToFirebaseFirst(params: {
       : doc(collection(db, 'community_posts'));
     await setDoc(postRef, {
       authorUid: uid,
-      authorName: params.authorName,
-      authorIgn: params.authorIgn,
+      authorName: params.authorName.slice(0, 60),
+      authorIgn: params.authorIgn.slice(0, 32),
       authorBadge: params.authorBadge,
-      title: params.title,
-      caption: params.caption,
-      imageUrl: params.imageUrl,
-      storagePath: params.storagePath,
+      title: params.title.slice(0, 120),
+      caption: params.caption.slice(0, 1000),
+      imageUrl: params.imageUrl.slice(0, 1000),
+      storagePath: params.storagePath.slice(0, 300),
       likesCount: 0,
       commentsCount: 0,
       createdAt: serverTimestamp(),
@@ -229,13 +256,13 @@ export async function mirrorNewsPublishToFirebaseFirst(params: {
   if (!uid) return;
   try {
     await setDoc(doc(db, 'news', params.newsId), {
-      title: params.title,
+      title: params.title.slice(0, 120),
       category: params.category,
-      summary: params.summary,
-      content: params.content,
-      imageUrl: params.imageUrl,
+      summary: params.summary.slice(0, 300),
+      content: params.content.slice(0, 8000),
+      imageUrl: params.imageUrl.slice(0, 500),
       authorName: 'Admin Team',
-      authorRole: params.authorRole,
+      authorRole: params.authorRole.slice(0, 60),
       authorUid: uid,
       flaggedForDeletion: false,
       flaggedBy: '',
@@ -265,7 +292,7 @@ export async function mirrorRecruitmentToggleToFirebaseFirst(
   try {
     await updateDoc(doc(db, 'server_config', 'public'), {
       recruitmentOpen: nextOpen,
-      updatedBy,
+      updatedBy: updatedBy.slice(0, 80),
       updatedAt: serverTimestamp(),
     });
   } catch {
@@ -277,6 +304,7 @@ export async function mirrorServerConfigToFirebaseFirst(params: {
   serverOnline: boolean;
   onlinePlayers: number;
   maxPlayers: number;
+  recruitmentOpen?: boolean;
   motd: string;
   updatedBy: string;
   serverIp?: string;
@@ -285,31 +313,33 @@ export async function mirrorServerConfigToFirebaseFirst(params: {
 }): Promise<void> {
   if (!auth.currentUser) return;
   try {
+    const pubRef = doc(db, 'server_config', 'public');
+    const pubSnap = await getDoc(pubRef);
+    const recruitmentOpen =
+      typeof params.recruitmentOpen === 'boolean'
+        ? params.recruitmentOpen
+        : Boolean(pubSnap.exists() ? pubSnap.data()?.recruitmentOpen : false);
+
     const batch = writeBatch(db);
     batch.set(
-      doc(db, 'server_config', 'public'),
+      pubRef,
       {
-        serverOnline: params.serverOnline,
-        onlinePlayers: params.onlinePlayers,
-        maxPlayers: params.maxPlayers,
-        recruitmentOpen: false,
-        motd: params.motd,
-        updatedBy: params.updatedBy,
+        serverOnline: Boolean(params.serverOnline),
+        onlinePlayers: Number(params.onlinePlayers || 0),
+        maxPlayers: Math.max(1, Number(params.maxPlayers || 100)),
+        recruitmentOpen,
+        motd: params.motd.slice(0, 200),
+        updatedBy: params.updatedBy.slice(0, 80),
         updatedAt: serverTimestamp(),
-      },
-      { merge: true }
+      }
     );
     if (params.serverIp) {
-      batch.set(
-        doc(db, 'server_config', 'private'),
-        {
-          serverIp: params.serverIp,
-          serverPort: params.serverPort || '25565',
-          serverVersion: params.serverVersion || 'Java & Bedrock 1.21.4',
-          updatedAt: serverTimestamp(),
-        },
-        { merge: true }
-      );
+      batch.set(doc(db, 'server_config', 'private'), {
+        serverIp: params.serverIp.slice(0, 120),
+        serverPort: (params.serverPort || '25565').slice(0, 16),
+        serverVersion: (params.serverVersion || 'Java & Bedrock 1.21.4').slice(0, 40),
+        updatedAt: serverTimestamp(),
+      });
     }
     await batch.commit();
   } catch {
@@ -328,9 +358,9 @@ export async function mirrorCommentToFirebaseFirst(params: {
   try {
     await addDoc(collection(db, 'community_posts', params.postId, 'comments'), {
       authorUid: uid,
-      authorName: params.authorName,
+      authorName: params.authorName.slice(0, 60),
       authorBadge: params.authorBadge,
-      text: params.text,
+      text: params.text.slice(0, 800),
       createdAt: serverTimestamp(),
     });
     await updateDoc(doc(db, 'community_posts', params.postId), {
@@ -348,10 +378,12 @@ export async function syncFullStateToFirebase(params: {
   users: UserProfile[];
   pendingUsers: PendingUser[];
   news: NewsPost[];
+  communityPosts?: CommunityPost[];
+  admins?: AdminAccount[];
 }): Promise<{ syncedCount: number }> {
   const uid = auth.currentUser?.uid;
   if (!uid) {
-    throw new Error('Connect your Google Admin account first to write directly to Firebase Firestore.');
+    throw new Error('Connect your Google Admin account first to sync directly with Firebase Firestore (1st Data Server).');
   }
 
   let syncedCount = 0;
@@ -360,7 +392,7 @@ export async function syncFullStateToFirebase(params: {
     await setDoc(doc(db, 'server_config', 'public'), {
       serverOnline: Boolean(params.serverConfigPublic.serverOnline),
       onlinePlayers: Number(params.serverConfigPublic.onlinePlayers || 0),
-      maxPlayers: Number(params.serverConfigPublic.maxPlayers || 100),
+      maxPlayers: Math.max(1, Number(params.serverConfigPublic.maxPlayers || 100)),
       recruitmentOpen: Boolean(params.serverConfigPublic.recruitmentOpen),
       motd: String(params.serverConfigPublic.motd || '').slice(0, 200),
       updatedBy: String(params.serverConfigPublic.updatedBy || 'Admin').slice(0, 80),
@@ -383,25 +415,53 @@ export async function syncFullStateToFirebase(params: {
 
   for (const u of params.users.slice(0, 100)) {
     try {
-      await setDoc(doc(db, 'users', u.id), {
-        authUid: String(u.authUid || '').slice(0, 128),
-        ocName: String(u.ocName || 'Player').slice(0, 50),
-        ign: String(u.ign || 'Player').slice(0, 32),
-        email: String(u.email || '').slice(0, 150),
-        emailLower: String(u.emailLower || u.email || '').toLowerCase().slice(0, 150),
-        age: Math.min(120, Math.max(13, Number(u.age || 18))),
-        gender: String(u.gender || 'Prefer not to say').slice(0, 40),
-        country: String(u.country || 'Unknown').slice(0, 80),
-        passwordHash: 'scrypt$synced_placeholder_hash_0000',
-        serverCode: String(u.serverCode || 'TLS-SYNC-0000').slice(0, 32),
-        serverIp: String(u.serverIp || params.serverConfigPrivate.serverIp || 'play.thelostsoles.net').slice(0, 120),
-        status: u.status === 'banned' ? 'banned' : 'active',
-        banReason: String(u.banReason || '').slice(0, 1000),
-        ...(u.bannedBy ? { bannedBy: String(u.bannedBy).slice(0, 80) } : {}),
-        approvedBy: String(u.approvedBy || 'Admin').slice(0, 80),
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      });
+      const userRef = doc(db, 'users', u.id);
+      const existing = await getDoc(userRef);
+      if (!existing.exists()) {
+        await setDoc(userRef, {
+          authUid: String(u.authUid || '').slice(0, 128),
+          ocName: String(u.ocName || 'Player').slice(0, 50),
+          ign: String(u.ign || 'Player').slice(0, 32),
+          email: String(u.email || '').slice(0, 150),
+          emailLower: String(u.emailLower || u.email || '').toLowerCase().slice(0, 150),
+          age: Math.min(120, Math.max(13, Number(u.age || 18))),
+          gender: String(u.gender || 'Prefer not to say').slice(0, 40),
+          country: String(u.country || 'Unknown').slice(0, 80),
+          passwordHash: 'scrypt$synced_placeholder_hash_0000',
+          serverCode: String(u.serverCode || 'TLS-SYNC-0000').slice(0, 32),
+          serverIp: String(u.serverIp || params.serverConfigPrivate.serverIp || 'play.thelostsoles.net').slice(0, 120),
+          status: 'active',
+          banReason: '',
+          approvedBy: String(u.approvedBy || 'Admin').slice(0, 80),
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+        if (u.status === 'banned') {
+          await updateDoc(userRef, {
+            status: 'banned',
+            banReason: String(u.banReason || 'Banned by Admin').slice(0, 1000),
+            bannedBy: String(u.bannedBy || 'Admin').slice(0, 80),
+            updatedAt: serverTimestamp(),
+          });
+        }
+      } else {
+        await updateDoc(userRef, {
+          ocName: String(u.ocName || 'Player').slice(0, 50),
+          ign: String(u.ign || 'Player').slice(0, 32),
+          email: String(u.email || '').slice(0, 150),
+          emailLower: String(u.emailLower || u.email || '').toLowerCase().slice(0, 150),
+          age: Math.min(120, Math.max(13, Number(u.age || 18))),
+          gender: String(u.gender || 'Prefer not to say').slice(0, 40),
+          country: String(u.country || 'Unknown').slice(0, 80),
+          serverCode: String(u.serverCode || 'TLS-SYNC-0000').slice(0, 32),
+          serverIp: String(u.serverIp || params.serverConfigPrivate.serverIp || 'play.thelostsoles.net').slice(0, 120),
+          status: u.status === 'banned' ? 'banned' : 'active',
+          banReason: String(u.banReason || '').slice(0, 1000),
+          ...(u.bannedBy ? { bannedBy: String(u.bannedBy).slice(0, 80) } : {}),
+          approvedBy: String(u.approvedBy || 'Admin').slice(0, 80),
+          updatedAt: serverTimestamp(),
+        });
+      }
       syncedCount++;
     } catch (err) {
       handleFirestoreError(err, OperationType.WRITE, `users/${u.id}`);
@@ -410,20 +470,24 @@ export async function syncFullStateToFirebase(params: {
 
   for (const p of params.pendingUsers.filter((x) => x.status === 'pending').slice(0, 100)) {
     try {
-      await setDoc(doc(db, 'pending_users', p.id), {
-        ocName: String(p.ocName || 'Player').slice(0, 50),
-        ign: String(p.ign || 'Player').slice(0, 32),
-        email: String(p.email || '').slice(0, 150),
-        emailLower: String(p.emailLower || p.email || '').toLowerCase().slice(0, 150),
-        age: Math.min(120, Math.max(13, Number(p.age || 18))),
-        gender: String(p.gender || 'Prefer not to say').slice(0, 40),
-        country: String(p.country || 'Unknown').slice(0, 80),
-        passwordHash: 'scrypt$synced_placeholder_hash_0000',
-        status: 'pending',
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      });
-      syncedCount++;
+      const pendingRef = doc(db, 'pending_users', p.id);
+      const existing = await getDoc(pendingRef);
+      if (!existing.exists()) {
+        await setDoc(pendingRef, {
+          ocName: String(p.ocName || 'Player').slice(0, 50),
+          ign: String(p.ign || 'Player').slice(0, 32),
+          email: String(p.email || '').slice(0, 150),
+          emailLower: String(p.emailLower || p.email || '').toLowerCase().slice(0, 150),
+          age: Math.min(120, Math.max(13, Number(p.age || 18))),
+          gender: String(p.gender || 'Prefer not to say').slice(0, 40),
+          country: String(p.country || 'Unknown').slice(0, 80),
+          passwordHash: 'scrypt$synced_placeholder_hash_0000',
+          status: 'pending',
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+        syncedCount++;
+      }
     } catch (err) {
       handleFirestoreError(err, OperationType.WRITE, `pending_users/${p.id}`);
     }
@@ -434,24 +498,101 @@ export async function syncFullStateToFirebase(params: {
       const summary = String(n.summary || n.content || '').slice(0, 300);
       const content = String(n.content || n.summary || '').slice(0, 8000);
       if (summary.length < 10 || content.length < 10) continue;
-      await setDoc(doc(db, 'news', n.id), {
-        title: String(n.title || 'Update').slice(0, 120),
-        category: n.category || 'Announcement',
-        summary,
-        content,
-        imageUrl: String(n.imageUrl || '').slice(0, 500),
-        authorName: String(n.authorName || 'Admin Team').slice(0, 60),
-        authorRole: String(n.authorRole || 'Super Admin').slice(0, 60),
-        authorUid: uid,
-        flaggedForDeletion: Boolean(n.flaggedForDeletion),
-        flaggedBy: String(n.flaggedBy || '').slice(0, 80),
-        flagReason: String(n.flagReason || '').slice(0, 500),
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      });
+      const newsRef = doc(db, 'news', n.id);
+      const existing = await getDoc(newsRef);
+      if (!existing.exists()) {
+        await setDoc(newsRef, {
+          title: String(n.title || 'Update').slice(0, 120),
+          category: n.category || 'Announcement',
+          summary,
+          content,
+          imageUrl: String(n.imageUrl || '').slice(0, 500),
+          authorName: String(n.authorName || 'Admin Team').slice(0, 60),
+          authorRole: String(n.authorRole || 'Super Admin').slice(0, 60),
+          authorUid: uid,
+          flaggedForDeletion: false,
+          flaggedBy: '',
+          flagReason: '',
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+      } else {
+        await updateDoc(newsRef, {
+          title: String(n.title || 'Update').slice(0, 120),
+          category: n.category || 'Announcement',
+          summary,
+          content,
+          imageUrl: String(n.imageUrl || '').slice(0, 500),
+          flaggedForDeletion: Boolean(n.flaggedForDeletion),
+          flaggedBy: String(n.flaggedBy || '').slice(0, 80),
+          flagReason: String(n.flagReason || '').slice(0, 500),
+          updatedAt: serverTimestamp(),
+        });
+      }
       syncedCount++;
     } catch (err) {
       handleFirestoreError(err, OperationType.WRITE, `news/${n.id}`);
+    }
+  }
+
+  for (const post of (params.communityPosts || []).slice(0, 50)) {
+    try {
+      if (!post.imageUrl || post.imageUrl.length > 1000) continue;
+      const postRef = doc(db, 'community_posts', post.id);
+      const existing = await getDoc(postRef);
+      if (!existing.exists()) {
+        await setDoc(postRef, {
+          authorUid: uid,
+          authorName: String(post.authorName || 'Member').slice(0, 60),
+          authorIgn: String(post.authorIgn || 'Member').slice(0, 32),
+          authorBadge: post.authorBadge === 'Admin Team' ? 'Admin Team' : 'Member',
+          title: String(post.title || 'Build').slice(0, 120),
+          caption: String(post.caption || 'Minecraft screenshot').slice(0, 1000),
+          imageUrl: String(post.imageUrl).slice(0, 1000),
+          storagePath: String(post.storagePath || '').slice(0, 300),
+          likesCount: 0,
+          commentsCount: 0,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+        syncedCount++;
+      }
+    } catch {
+      // Skip posts that fail custom rule checks
+    }
+  }
+
+  for (const adm of (params.admins || []).slice(0, 50)) {
+    try {
+      const adminId = String(adm.adminId || '').trim();
+      if (!adminId || adminId === 'rahin' || !/^[a-zA-Z0-9_-]{2,40}$/.test(adminId)) continue;
+      const admRef = doc(db, 'admins', adminId);
+      const existing = await getDoc(admRef);
+      if (!existing.exists()) {
+        await setDoc(admRef, {
+          adminId,
+          username: String(adm.username || adminId).slice(0, 50),
+          email: String(adm.email || `${adminId}@thelostsoles.net`).slice(0, 150),
+          emailLower: String(adm.emailLower || adm.email || `${adminId}@thelostsoles.net`).toLowerCase().slice(0, 150),
+          authUid: String(adm.authUid || '').slice(0, 128),
+          role: adm.role,
+          slotIndex: Number(adm.slotIndex || 0),
+          passwordHash: 'scrypt$synced_placeholder_hash_0000',
+          active: Boolean(adm.active),
+          createdBy: String(adm.createdBy || 'Rahin').slice(0, 80),
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+        syncedCount++;
+      } else {
+        await updateDoc(admRef, {
+          role: adm.role,
+          active: Boolean(adm.active),
+          updatedAt: serverTimestamp(),
+        });
+      }
+    } catch {
+      // Skip non-compliant admin entries safely
     }
   }
 
@@ -472,19 +613,51 @@ function normalizeTimestamp(val: unknown): number {
 }
 
 export async function pullRecordsFromFirebase(): Promise<{
+  serverConfigPublic: ServerConfigPublic | null;
+  serverConfigPrivate: ServerConfigPrivate | null;
   users: UserProfile[];
   pendingUsers: PendingUser[];
   news: NewsPost[];
   communityPosts: CommunityPost[];
+  admins: AdminAccount[];
 }> {
   if (!auth.currentUser) {
     throw new Error('Connect your Google Admin account first to read protected records from Firebase Firestore.');
   }
 
+  let serverConfigPublic: ServerConfigPublic | null = null;
+  let serverConfigPrivate: ServerConfigPrivate | null = null;
   const users: UserProfile[] = [];
   const pendingUsers: PendingUser[] = [];
   const news: NewsPost[] = [];
   const communityPosts: CommunityPost[] = [];
+  const admins: AdminAccount[] = [];
+
+  try {
+    const pubSnap = await getDoc(doc(db, 'server_config', 'public'));
+    if (pubSnap.exists()) {
+      const raw = pubSnap.data();
+      serverConfigPublic = {
+        ...(raw as ServerConfigPublic),
+        updatedAt: normalizeTimestamp(raw.updatedAt),
+      };
+    }
+  } catch (err) {
+    handleFirestoreError(err, OperationType.GET, 'server_config/public');
+  }
+
+  try {
+    const privSnap = await getDoc(doc(db, 'server_config', 'private'));
+    if (privSnap.exists()) {
+      const raw = privSnap.data();
+      serverConfigPrivate = {
+        ...(raw as ServerConfigPrivate),
+        updatedAt: normalizeTimestamp(raw.updatedAt),
+      };
+    }
+  } catch (err) {
+    handleFirestoreError(err, OperationType.GET, 'server_config/private');
+  }
 
   try {
     const snap = await getDocs(query(collection(db, 'users'), limit(100)));
@@ -546,5 +719,28 @@ export async function pullRecordsFromFirebase(): Promise<{
     handleFirestoreError(err, OperationType.LIST, 'community_posts');
   }
 
-  return { users, pendingUsers, news, communityPosts };
+  try {
+    const snap = await getDocs(query(collection(db, 'admins'), limit(50)));
+    snap.forEach((d) => {
+      const raw = d.data();
+      admins.push({
+        id: d.id,
+        ...raw,
+        createdAt: normalizeTimestamp(raw.createdAt),
+        updatedAt: normalizeTimestamp(raw.updatedAt),
+      } as AdminAccount);
+    });
+  } catch {
+    // Non-Super Admin roles may not list admins
+  }
+
+  return {
+    serverConfigPublic,
+    serverConfigPrivate,
+    users,
+    pendingUsers,
+    news,
+    communityPosts,
+    admins,
+  };
 }
