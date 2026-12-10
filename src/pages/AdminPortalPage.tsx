@@ -7,19 +7,24 @@ import {
   Check,
   CheckCircle2,
   ClipboardList,
+  Cloud,
+  Copy,
   Database,
+  Download,
   FileWarning,
   Flag,
   Mail,
   MessageSquare,
   Newspaper,
   Pencil,
+  RefreshCw,
   Send,
   Settings,
   Shield,
   ShieldAlert,
   ShieldCheck,
   Trash2,
+  Upload,
   UserMinus,
   UserPlus,
   Users,
@@ -34,11 +39,17 @@ import {
 } from '../lib/emailjs';
 import { storage } from '../lib/firebase';
 import {
+  mirrorApproveUserToFirebaseFirst,
+  mirrorBanStatusToFirebaseFirst,
   mirrorCommentToFirebaseFirst,
   mirrorNewsDeleteToFirebaseFirst,
   mirrorNewsPublishToFirebaseFirst,
   mirrorRecruitmentToggleToFirebaseFirst,
+  mirrorRejectUserToFirebaseFirst,
   mirrorServerConfigToFirebaseFirst,
+  mirrorUpdateUserToFirebaseFirst,
+  pullRecordsFromFirebase,
+  syncFullStateToFirebase,
 } from '../lib/firebaseSync';
 import { parseJsonResponse } from '../lib/http';
 import {
@@ -66,6 +77,25 @@ type AdminTab =
   | 'reports'
   | 'announcements'
   | 'recruitment';
+
+interface SyncStatus {
+  kvEnabled: boolean;
+  kvStatus: string;
+  kvError: string;
+  sheetsEnabled: boolean;
+  sheetsStatus: string;
+  sheetsError: string;
+  lastSheetsSyncAt: string;
+  stateVersion: number;
+  counts: {
+    users: number;
+    pendingUsers: number;
+    communityPosts: number;
+    news: number;
+    admins: number;
+    auditLogs: number;
+  };
+}
 
 function formatTime(ts: unknown): string {
   if (!ts) return 'Just now';
@@ -100,6 +130,7 @@ export function AdminPortalPage() {
     adminProfile,
     isAdminSessionActive,
     setShowAdminLoginModal,
+    signInAdminWithGoogle,
     serverConfigPublic,
     serverConfigPrivate,
     newsList,
@@ -157,6 +188,15 @@ export function AdminPortalPage() {
   } | null>(null);
   const [staffActionBusy, setStaffActionBusy] = useState(false);
   const [backingUpSheets, setBackingUpSheets] = useState(false);
+  const [restoringSheets, setRestoringSheets] = useState(false);
+  const [testingSheets, setTestingSheets] = useState(false);
+  const [savingSheetsUrl, setSavingSheetsUrl] = useState(false);
+  const [copyingCodeGs, setCopyingCodeGs] = useState(false);
+  const [sheetsUrlInput, setSheetsUrlInput] = useState('');
+  const [syncingFirebase, setSyncingFirebase] = useState(false);
+  const [importingFirebase, setImportingFirebase] = useState(false);
+  const [connectingGoogle, setConnectingGoogle] = useState(false);
+  const [syncStatus, setSyncStatus] = useState<SyncStatus | null>(null);
   const [emailConfigStatus, setEmailConfigStatus] = useState<EmailJSConfigStatus | null>(null);
   const [emailIssueBanner, setEmailIssueBanner] = useState<string>('');
   const [resendingEmailId, setResendingEmailId] = useState<string | null>(null);
@@ -241,6 +281,7 @@ export function AdminPortalPage() {
         auditLogs?: AuditLog[];
         supportThreads?: SupportThread[];
         serverConfigPrivate?: ServerConfigPrivate;
+        syncStatus?: SyncStatus;
       }>(res);
       if (Array.isArray(data.pendingUsers)) setPendingUsers(data.pendingUsers);
       if (Array.isArray(data.usersList)) setUsersList(data.usersList);
@@ -251,6 +292,7 @@ export function AdminPortalPage() {
       if (Array.isArray(data.promoRequests)) setPromoRequests(data.promoRequests);
       if (Array.isArray(data.auditLogs)) setAuditLogs(data.auditLogs);
       if (Array.isArray(data.supportThreads)) setSupportThreads(data.supportThreads);
+      if (data.syncStatus) setSyncStatus(data.syncStatus);
     } catch {
       // ignore transient network errors
     }
@@ -339,9 +381,33 @@ export function AdminPortalPage() {
         },
         body: JSON.stringify({ pendingId: pending.id }),
       });
-      const data = await parseJsonResponse<{ ok?: boolean; serverCode?: string; error?: string }>(res);
+      const data = await parseJsonResponse<{
+        ok?: boolean;
+        serverCode?: string;
+        user?: UserProfile;
+        error?: string;
+      }>(res);
       if (!res.ok || !data.ok || !data.serverCode) {
         throw new Error(data.error || 'Failed to approve registration.');
+      }
+
+      if (data.user) {
+        await mirrorApproveUserToFirebaseFirst({
+          pendingId: pending.id,
+          reviewedBy: adminProfile.username,
+          user: {
+            id: data.user.id,
+            ocName: data.user.ocName,
+            ign: data.user.ign,
+            email: data.user.email,
+            age: data.user.age,
+            gender: data.user.gender,
+            country: data.user.country,
+            serverCode: data.serverCode,
+            serverIp: data.user.serverIp || serverConfigPrivate.serverIp,
+            approvedBy: adminProfile.username,
+          },
+        });
       }
 
       const emailResult = await sendApprovalEmail(
@@ -382,6 +448,7 @@ export function AdminPortalPage() {
       if (!res.ok || !data.ok) {
         throw new Error(data.error || 'Failed to reject registration.');
       }
+      await mirrorRejectUserToFirebaseFirst(pending.id, adminProfile.username);
       await loadDashboard();
       notify(`Rejected registration for ${pending.ign}.`);
     } catch (err) {
@@ -412,6 +479,12 @@ export function AdminPortalPage() {
         throw new Error(data.error || 'Ban action failed.');
       }
       if (data.mode === 'direct') {
+        await mirrorBanStatusToFirebaseFirst({
+          userId: banTarget.id,
+          status: 'banned',
+          banReason: cleanReason,
+          bannedBy: adminProfile.username,
+        });
         notify(`${banTarget.ign} has been banned.`);
       } else {
         notify(`Ban request for ${banTarget.ign} submitted to Pending Approval queue.`);
@@ -945,6 +1018,193 @@ export function AdminPortalPage() {
     }
   };
 
+  const handleRestoreFromSheets = async () => {
+    if (!isSuperAdmin || restoringSheets) return;
+    setRestoringSheets(true);
+    try {
+      const res = await fetch('/api/admin/restore-sheets', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${authToken}` },
+      });
+      const data = await parseJsonResponse<{
+        ok?: boolean;
+        counts?: { users?: number; communityPosts?: number };
+        error?: string;
+      }>(res);
+      if (!res.ok || !data.ok) {
+        throw new Error(data.error || 'Google Sheets restore failed.');
+      }
+      await refreshPublicData();
+      await loadDashboard();
+      notify(
+        `Restored data from Google Sheets (${data.counts?.users ?? 0} players, ${data.counts?.communityPosts ?? 0} posts).`
+      );
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'Google Sheets restore error.');
+    } finally {
+      setRestoringSheets(false);
+    }
+  };
+
+  const handleTestSheetsConnection = async () => {
+    if (!isSuperAdmin || testingSheets) return;
+    setTestingSheets(true);
+    try {
+      const res = await fetch('/api/admin/test-sheets', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${authToken}`,
+        },
+        body: JSON.stringify({ url: sheetsUrlInput.trim() }),
+      });
+      const data = await parseJsonResponse<{
+        ok?: boolean;
+        supportsPull?: boolean;
+        spreadsheetName?: string;
+        error?: string;
+      }>(res);
+      await loadDashboard();
+      if (!res.ok || !data.ok) {
+        throw new Error(data.error || 'Google Sheets connection check failed.');
+      }
+      if (data.supportsPull) {
+        notify(`Connected to "${data.spreadsheetName || 'Google Sheets'}" with Pull & Restore enabled.`);
+      } else {
+        notify(
+          `Reached "${data.spreadsheetName || 'Google Sheets'}", but Apps Script is on an older Code.gs. Click "Copy Code.gs", paste into Apps Script, and deploy a New version.`
+        );
+      }
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'Google Sheets test error.');
+    } finally {
+      setTestingSheets(false);
+    }
+  };
+
+  const handleSaveSheetsUrl = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!isSuperAdmin || savingSheetsUrl) return;
+    setSavingSheetsUrl(true);
+    try {
+      const res = await fetch('/api/admin/sheets-config', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${authToken}`,
+        },
+        body: JSON.stringify({ url: sheetsUrlInput.trim() }),
+      });
+      const data = await parseJsonResponse<{
+        ok?: boolean;
+        cleared?: boolean;
+        supportsPull?: boolean;
+        spreadsheetName?: string;
+        error?: string;
+      }>(res);
+      if (!res.ok || !data.ok) {
+        throw new Error(data.error || 'Failed to update Google Sheets URL.');
+      }
+      await loadDashboard();
+      if (data.cleared) {
+        notify('Cleared runtime Sheets URL override (using Secrets value).');
+      } else if (data.supportsPull) {
+        notify(`Activated Google Sheets endpoint ("${data.spreadsheetName || 'Spreadsheet'}") with Pull & Restore.`);
+      } else {
+        notify(
+          `Saved endpoint ("${data.spreadsheetName || 'Spreadsheet'}"), but it still runs old Code.gs. Click "Copy Code.gs" and redeploy a New version.`
+        );
+      }
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'Failed to save Google Sheets URL.');
+    } finally {
+      setSavingSheetsUrl(false);
+    }
+  };
+
+  const handleCopyAppsScriptCode = async () => {
+    if (!isSuperAdmin || copyingCodeGs) return;
+    setCopyingCodeGs(true);
+    try {
+      const res = await fetch('/api/admin/apps-script-code', {
+        headers: { Authorization: `Bearer ${authToken}` },
+      });
+      const data = await parseJsonResponse<{ ok?: boolean; code?: string; error?: string }>(res);
+      if (!res.ok || !data.ok || !data.code) {
+        throw new Error(data.error || 'Could not load Code.gs.');
+      }
+      await navigator.clipboard.writeText(data.code);
+      notify(
+        'Copied updated Code.gs to clipboard! Paste into Apps Script, Save, then Deploy -> Manage deployments -> Edit -> New version.'
+      );
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'Clipboard copy failed.');
+    } finally {
+      setCopyingCodeGs(false);
+    }
+  };
+
+  const handleConnectGoogleFirebase = async () => {
+    if (connectingGoogle) return;
+    setConnectingGoogle(true);
+    try {
+      const res = await signInAdminWithGoogle();
+      notify(res.message);
+    } finally {
+      setConnectingGoogle(false);
+    }
+  };
+
+  const handleBackupToFirebase = async () => {
+    if (!isSuperAdmin || syncingFirebase) return;
+    setSyncingFirebase(true);
+    try {
+      const res = await syncFullStateToFirebase({
+        serverConfigPublic,
+        serverConfigPrivate,
+        users: usersList,
+        pendingUsers,
+        news: newsList,
+      });
+      notify(`Synced ${res.syncedCount} record(s) directly to Firebase Firestore.`);
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'Firebase Firestore sync error.');
+    } finally {
+      setSyncingFirebase(false);
+    }
+  };
+
+  const handleImportFromFirebase = async () => {
+    if (!isSuperAdmin || importingFirebase) return;
+    setImportingFirebase(true);
+    try {
+      const pulled = await pullRecordsFromFirebase();
+      const res = await fetch('/api/admin/import-firebase', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${authToken}`,
+        },
+        body: JSON.stringify(pulled),
+      });
+      const data = await parseJsonResponse<{ ok?: boolean; importedCount?: number; error?: string }>(res);
+      if (!res.ok || !data.ok) {
+        throw new Error(data.error || 'Failed to import Firebase records.');
+      }
+      await refreshPublicData();
+      await loadDashboard();
+      notify(
+        data.importedCount
+          ? `Imported ${data.importedCount} missing record(s) from Firebase Firestore into backend & Google Sheets.`
+          : 'Backend is already up to date with Firebase Firestore.'
+      );
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'Firebase import error.');
+    } finally {
+      setImportingFirebase(false);
+    }
+  };
+
   const openPendingSignups = pendingUsers.filter((p) => p.status === 'pending');
   const openReports = reports.filter((r) => r.status === 'open');
   const pendingAdminApps = adminApps.filter((a) => a.status === 'pending');
@@ -965,6 +1225,12 @@ export function AdminPortalPage() {
       if (!res.ok || !data.ok) {
         throw new Error(data.error || 'Failed to unban player.');
       }
+      await mirrorBanStatusToFirebaseFirst({
+        userId: targetUser.id,
+        status: 'active',
+        banReason: '',
+        bannedBy: '',
+      });
       await loadDashboard();
       notify(`Player ${targetUser.ign} has been unbanned and restored to Active status.`);
     } catch (err) {
@@ -1011,6 +1277,17 @@ export function AdminPortalPage() {
       if (!res.ok || !data.ok) {
         throw new Error(data.error || 'Failed to update player data.');
       }
+      await mirrorUpdateUserToFirebaseFirst({
+        id: editPlayerTarget.id,
+        ocName: editPlayerOcName.trim(),
+        ign: editPlayerIgn.trim(),
+        email: editPlayerEmail.trim(),
+        age: Number(editPlayerAge),
+        gender: editPlayerGender.trim(),
+        country: editPlayerCountry.trim(),
+        serverCode: editPlayerServerCode.trim().toUpperCase(),
+        serverIp: editPlayerTarget.serverIp || serverConfigPrivate.serverIp,
+      });
       setEditPlayerTarget(null);
       setEditPlayerNewPassword('');
       await loadDashboard();
@@ -1446,18 +1723,234 @@ export function AdminPortalPage() {
                   Save Realm Configuration
                 </button>
                 {isSuperAdmin && (
-                  <button
-                    type="button"
-                    disabled={backingUpSheets}
-                    onClick={() => void handleManualSheetsBackup()}
-                    className="voxel-btn-gold px-4 py-2 text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-60"
-                  >
-                    <Database className="w-3.5 h-3.5" />
-                    {backingUpSheets ? 'Syncing to Sheets...' : 'Backup to Google Sheets'}
-                  </button>
+                  <>
+                    <button
+                      type="button"
+                      disabled={backingUpSheets}
+                      onClick={() => void handleManualSheetsBackup()}
+                      className="voxel-btn-gold px-4 py-2 text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-60"
+                    >
+                      <Upload className="w-3.5 h-3.5" />
+                      {backingUpSheets ? 'Syncing to Sheets...' : 'Backup to Google Sheets'}
+                    </button>
+                    <button
+                      type="button"
+                      disabled={restoringSheets}
+                      onClick={() => void handleRestoreFromSheets()}
+                      className="voxel-btn-slate px-4 py-2 text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-60"
+                    >
+                      <Download className="w-3.5 h-3.5" />
+                      {restoringSheets ? 'Restoring...' : 'Restore from Google Sheets'}
+                    </button>
+                  </>
                 )}
               </div>
             </form>
+          )}
+
+          {/* Backend, Firebase Firestore & Google Sheets Data Server Panel */}
+          {isSuperAdmin && (
+            <div className="voxel-panel p-6 space-y-5 border border-[#38B000]/40">
+              <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[#262B31] pb-3">
+                <div className="flex items-center gap-2">
+                  <Database className="w-5 h-5 text-[#FFB703]" />
+                  <h2 className="font-pixel text-base text-white">
+                    Data Servers &amp; Backup Center (Google Sheets + Firebase)
+                  </h2>
+                </div>
+                <span className="text-xs font-mono text-[#9AA6B2]">
+                  Users: {syncStatus?.counts?.users ?? usersList.length} · Pending:{' '}
+                  {syncStatus?.counts?.pendingUsers ?? openPendingSignups.length} · Posts:{' '}
+                  {syncStatus?.counts?.communityPosts ?? communityPosts.length} · Logs:{' '}
+                  {syncStatus?.counts?.auditLogs ?? auditLogs.length}
+                </span>
+              </div>
+
+              <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+                {/* Google Sheets Data Server Card */}
+                <div className="bg-[#14171A] border border-[#262B31] p-4 space-y-3">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-xs font-bold text-white flex items-center gap-1.5">
+                      <Database className="w-4 h-4 text-[#38B000]" />
+                      Google Sheets Data Server
+                    </span>
+                    <span
+                      className={`text-[11px] font-mono px-2 py-0.5 border ${
+                        syncStatus?.sheetsStatus === 'ok'
+                          ? 'bg-[#38B000]/15 text-[#66E32B] border-[#38B000]/40'
+                          : syncStatus?.sheetsStatus === 'error'
+                          ? 'bg-[#DC2626]/15 text-[#FCA5A5] border-[#DC2626]/50'
+                          : 'bg-[#252A2F] text-[#CBD5E1] border-[#3A4149]'
+                      }`}
+                    >
+                      {(syncStatus?.sheetsStatus || 'pending').toUpperCase()}
+                    </span>
+                  </div>
+                  <p className="text-xs text-[#9AA6B2]">
+                    Auto-syncs every change and restores on cold start when Apps Script is updated.
+                  </p>
+                  {syncStatus?.sheetsError && (
+                    <p className="text-[11px] text-[#FCA5A5] bg-[#DC2626]/10 border border-[#DC2626]/40 p-2 break-words">
+                      {syncStatus.sheetsError}
+                    </p>
+                  )}
+                  {syncStatus?.lastSheetsSyncAt && (
+                    <p className="text-[11px] font-mono text-[#788591]">
+                      Last sync: {syncStatus.lastSheetsSyncAt}
+                    </p>
+                  )}
+                  <div className="flex flex-wrap gap-2 pt-1">
+                    <button
+                      type="button"
+                      disabled={backingUpSheets}
+                      onClick={() => void handleManualSheetsBackup()}
+                      className="voxel-btn-gold px-3 py-1.5 text-xs font-bold inline-flex items-center gap-1 cursor-pointer disabled:opacity-60"
+                    >
+                      <Upload className="w-3.5 h-3.5" />
+                      {backingUpSheets ? 'Pushing...' : 'Push Backup'}
+                    </button>
+                    <button
+                      type="button"
+                      disabled={restoringSheets}
+                      onClick={() => void handleRestoreFromSheets()}
+                      className="voxel-btn-emerald px-3 py-1.5 text-xs font-bold inline-flex items-center gap-1 cursor-pointer disabled:opacity-60"
+                    >
+                      <Download className="w-3.5 h-3.5" />
+                      {restoringSheets ? 'Pulling...' : 'Pull & Restore'}
+                    </button>
+                    <button
+                      type="button"
+                      disabled={testingSheets}
+                      onClick={() => void handleTestSheetsConnection()}
+                      className="voxel-btn-slate px-3 py-1.5 text-xs font-bold inline-flex items-center gap-1 cursor-pointer disabled:opacity-60"
+                    >
+                      <RefreshCw className="w-3.5 h-3.5" />
+                      {testingSheets ? 'Testing...' : 'Test'}
+                    </button>
+                    <button
+                      type="button"
+                      disabled={copyingCodeGs}
+                      onClick={() => void handleCopyAppsScriptCode()}
+                      className="voxel-btn-slate px-3 py-1.5 text-xs font-bold inline-flex items-center gap-1 cursor-pointer disabled:opacity-60"
+                    >
+                      <Copy className="w-3.5 h-3.5" />
+                      {copyingCodeGs ? 'Copying...' : 'Copy Code.gs'}
+                    </button>
+                  </div>
+                  <form onSubmit={handleSaveSheetsUrl} className="pt-2 border-t border-[#22272C] space-y-1.5">
+                    <label className="block text-[11px] font-semibold text-[#CBD5E1]">
+                      Switch / Test Apps Script /exec URL
+                    </label>
+                    <div className="flex gap-1.5">
+                      <input
+                        type="url"
+                        value={sheetsUrlInput}
+                        onChange={(e) => setSheetsUrlInput(e.target.value)}
+                        placeholder="https://script.google.com/macros/s/.../exec"
+                        className="voxel-input flex-1 min-w-0 px-2.5 py-1.5 text-[11px] font-mono"
+                      />
+                      <button
+                        type="submit"
+                        disabled={savingSheetsUrl}
+                        className="voxel-btn-emerald px-2.5 py-1.5 text-[11px] font-bold cursor-pointer shrink-0 disabled:opacity-60"
+                      >
+                        {savingSheetsUrl ? 'Saving...' : 'Apply'}
+                      </button>
+                    </div>
+                  </form>
+                </div>
+
+                {/* Firebase Firestore Card */}
+                <div className="bg-[#14171A] border border-[#262B31] p-4 space-y-3">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-xs font-bold text-white flex items-center gap-1.5">
+                      <Cloud className="w-4 h-4 text-[#FFB703]" />
+                      Firebase Firestore Sync
+                    </span>
+                    <span
+                      className={`text-[11px] font-mono px-2 py-0.5 border ${
+                        firebaseUser
+                          ? 'bg-[#38B000]/15 text-[#66E32B] border-[#38B000]/40'
+                          : 'bg-[#FFB703]/15 text-[#FFE082] border-[#FFB703]/40'
+                      }`}
+                    >
+                      {firebaseUser ? 'CONNECTED' : 'AUTH NEEDED'}
+                    </span>
+                  </div>
+                  <p className="text-xs text-[#9AA6B2]">
+                    {firebaseUser
+                      ? `Signed in as ${firebaseUser.email || firebaseUser.uid}`
+                      : 'Connect your Super Admin Google account (rahinemployee@gmail.com) to read/write Firestore directly.'}
+                  </p>
+                  <div className="flex flex-wrap gap-2 pt-1">
+                    {!firebaseUser && (
+                      <button
+                        type="button"
+                        disabled={connectingGoogle}
+                        onClick={() => void handleConnectGoogleFirebase()}
+                        className="voxel-btn-gold px-3 py-1.5 text-xs font-bold inline-flex items-center gap-1 cursor-pointer disabled:opacity-60"
+                      >
+                        <Cloud className="w-3.5 h-3.5" />
+                        {connectingGoogle ? 'Connecting...' : 'Connect Google'}
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      disabled={syncingFirebase || !firebaseUser}
+                      onClick={() => void handleBackupToFirebase()}
+                      className="voxel-btn-emerald px-3 py-1.5 text-xs font-bold inline-flex items-center gap-1 cursor-pointer disabled:opacity-50"
+                    >
+                      <Upload className="w-3.5 h-3.5" />
+                      {syncingFirebase ? 'Syncing...' : 'Push to Firebase'}
+                    </button>
+                    <button
+                      type="button"
+                      disabled={importingFirebase || !firebaseUser}
+                      onClick={() => void handleImportFromFirebase()}
+                      className="voxel-btn-slate px-3 py-1.5 text-xs font-bold inline-flex items-center gap-1 cursor-pointer disabled:opacity-50"
+                    >
+                      <Download className="w-3.5 h-3.5" />
+                      {importingFirebase ? 'Importing...' : 'Import from Firebase'}
+                    </button>
+                  </div>
+                </div>
+
+                {/* Server KV Storage Card */}
+                <div className="bg-[#14171A] border border-[#262B31] p-4 space-y-3">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-xs font-bold text-white flex items-center gap-1.5">
+                      <RefreshCw className="w-4 h-4 text-[#9AA6B2]" />
+                      Backend Cloud KV Cache
+                    </span>
+                    <span
+                      className={`text-[11px] font-mono px-2 py-0.5 border ${
+                        syncStatus?.kvStatus === 'ok'
+                          ? 'bg-[#38B000]/15 text-[#66E32B] border-[#38B000]/40'
+                          : syncStatus?.kvStatus === 'error'
+                          ? 'bg-[#DC2626]/15 text-[#FCA5A5] border-[#DC2626]/50'
+                          : 'bg-[#252A2F] text-[#CBD5E1] border-[#3A4149]'
+                      }`}
+                    >
+                      {(syncStatus?.kvStatus || 'pending').toUpperCase()}
+                    </span>
+                  </div>
+                  <p className="text-xs text-[#9AA6B2]">
+                    State revision:{' '}
+                    <span className="font-mono text-white">{syncStatus?.stateVersion || 0}</span>
+                  </p>
+                  {syncStatus?.kvError && (
+                    <p className="text-[11px] text-[#FCA5A5] bg-[#DC2626]/10 border border-[#DC2626]/40 p-2 break-words">
+                      {syncStatus.kvError}
+                    </p>
+                  )}
+                  {!syncStatus?.kvError && (
+                    <p className="text-[11px] text-[#788591]">
+                      KV writes automatically fail over to Google Sheets if unavailable.
+                    </p>
+                  )}
+                </div>
+              </div>
+            </div>
           )}
         </div>
       )}

@@ -3,6 +3,7 @@ import {
   User,
   onAuthStateChanged,
   signInWithEmailAndPassword,
+  signInWithPopup,
   signOut,
 } from 'firebase/auth';
 import {
@@ -23,6 +24,7 @@ import {
   BOOTSTRAPPED_SUPER_ADMIN_EMAIL,
   auth,
   db,
+  googleProvider,
 } from '../lib/firebase';
 import { parseJsonResponse } from '../lib/http';
 import {
@@ -72,6 +74,7 @@ interface AppContextValue {
   loadingPublicData: boolean;
   signInPlayerWithEmail: (email: string, password: string) => Promise<{ ok: boolean; message: string }>;
   verifyAndUnlockAdmin: (adminId: string, password: string) => Promise<{ ok: boolean; message: string }>;
+  signInAdminWithGoogle: () => Promise<{ ok: boolean; message: string }>;
   logoutAll: () => Promise<void>;
   refreshPublicData: () => Promise<void>;
   refreshSessionProfiles: () => Promise<void>;
@@ -415,6 +418,22 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     }
   }, []);
 
+  const signInAdminWithGoogle = useCallback(async () => {
+    try {
+      const result = await signInWithPopup(auth, googleProvider);
+      await loadProfilesForUser(result.user);
+      return {
+        ok: true,
+        message: `Connected Firebase as ${result.user.email || 'Google Admin'}.`,
+      };
+    } catch (err) {
+      return {
+        ok: false,
+        message: err instanceof Error ? err.message : 'Google Sign-In failed.',
+      };
+    }
+  }, [loadProfilesForUser]);
+
   const logoutAll = useCallback(async () => {
     try {
       if (auth.currentUser) {
@@ -493,6 +512,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         loadingPublicData,
         signInPlayerWithEmail,
         verifyAndUnlockAdmin,
+        signInAdminWithGoogle,
         logoutAll,
         refreshPublicData,
         refreshSessionProfiles,

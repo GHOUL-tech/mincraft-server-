@@ -16,7 +16,7 @@ const UPLOADS_DIR = IS_SERVERLESS
   ? path.join(os.tmpdir(), 'the-lost-soles-uploads')
   : path.resolve(process.cwd(), 'uploads');
 
-const KV_BASE = (
+const RAW_KV_BASE = (
   process.env.KV_REST_API_URL ||
   process.env.UPSTASH_REDIS_REST_URL ||
   process.env.REALM_SYNC_KV_URL ||
@@ -24,6 +24,7 @@ const KV_BASE = (
 )
   .trim()
   .replace(/\/+$/, '');
+const KV_BASE = /^https?:\/\/.+/.test(RAW_KV_BASE) ? RAW_KV_BASE : '';
 const KV_TOKEN = (
   process.env.KV_REST_API_TOKEN ||
   process.env.UPSTASH_REDIS_REST_TOKEN ||
@@ -31,6 +32,10 @@ const KV_TOKEN = (
   ''
 ).trim();
 const KV_ENABLED = Boolean(KV_BASE && KV_TOKEN);
+const KV_MISCONFIGURED_REASON =
+  RAW_KV_BASE && !KV_BASE
+    ? 'KV_REST_API_URL must be an https:// Upstash/Vercel KV URL (not a Spreadsheet ID).'
+    : '';
 const KV_STATE_KEY = 'the_lost_soles:realm_state:v1';
 const KV_VERSION_KEY = 'the_lost_soles:realm_version:v1';
 const KV_IMG_PREFIX = 'the_lost_soles:img:';
@@ -55,7 +60,13 @@ const SHEETS_APP_SCRIPT_URL = validateAppsScriptUrl(process.env.GOOGLE_SHEETS_AP
 const SHEETS_SYNC_SECRET = String(process.env.GOOGLE_SHEETS_SYNC_SECRET || '').trim();
 
 function getConfiguredSheetsUrl() {
-  return validateAppsScriptUrl(process.env.GOOGLE_SHEETS_APP_SCRIPT_URL) || SHEETS_APP_SCRIPT_URL;
+  const overrideUrl =
+    typeof state !== 'undefined' ? validateAppsScriptUrl(state?.sheetsAppScriptUrlOverride) : '';
+  return (
+    overrideUrl ||
+    validateAppsScriptUrl(process.env.GOOGLE_SHEETS_APP_SCRIPT_URL) ||
+    SHEETS_APP_SCRIPT_URL
+  );
 }
 
 const SESSION_SECRET = process.env.SESSION_SECRET || crypto.randomBytes(32).toString('hex');
@@ -174,6 +185,7 @@ function createInitialState() {
     supportMessages: {},
     auditLogs: [],
     uploadedImages: {},
+    sheetsAppScriptUrlOverride: '',
   };
 }
 
@@ -227,18 +239,31 @@ function loadStateFromDisk() {
 
 let state = loadStateFromDisk();
 let kvHydrated = false;
+let sheetsHydrated = false;
 let localSyncedVersion = Number(state.stateVersion || 0);
 let kvSyncPromise = null;
 let kvWriteChain = Promise.resolve();
+
+let lastKvStatus = KV_ENABLED ? 'pending' : KV_MISCONFIGURED_REASON ? 'error' : 'disabled';
+let lastKvError = KV_MISCONFIGURED_REASON;
+let lastSheetsStatus = getConfiguredSheetsUrl() ? 'pending' : 'disabled';
+let lastSheetsError = '';
+let lastSheetsSyncAt = '';
 
 async function kvGet(key) {
   if (!KV_ENABLED) return null;
   const res = await fetch(`${KV_BASE}/get/${encodeURIComponent(key)}`, {
     headers: { Authorization: `Bearer ${KV_TOKEN}` },
     cache: 'no-store',
+    signal: AbortSignal.timeout(8000),
   });
-  if (!res.ok) return null;
+  if (!res.ok) {
+    throw new Error(`KV GET failed with HTTP ${res.status}`);
+  }
   const data = await res.json();
+  if (data?.error) {
+    throw new Error(String(data.error));
+  }
   return data?.result ?? null;
 }
 
@@ -251,6 +276,7 @@ async function kvPipeline(commands) {
       'Content-Type': 'application/json',
     },
     body: JSON.stringify(commands),
+    signal: AbortSignal.timeout(10000),
   });
   if (!res.ok) {
     throw new Error(`KV pipeline failed with status ${res.status}`);
@@ -292,35 +318,85 @@ function writeStateToDisk(targetState) {
   }
 }
 
+function hasMeaningfulData(s) {
+  return (
+    Number(s?.stateVersion || 0) > 0 ||
+    (Array.isArray(s?.users) && s.users.length > 0) ||
+    (Array.isArray(s?.pendingUsers) && s.pendingUsers.length > 0) ||
+    (Array.isArray(s?.communityPosts) && s.communityPosts.length > 0) ||
+    (Array.isArray(s?.admins) && s.admins.length > 1) ||
+    (Array.isArray(s?.auditLogs) && s.auditLogs.length > 0)
+  );
+}
+
 async function syncStateFromKv() {
-  if (!KV_ENABLED) return;
   if (kvSyncPromise) {
     await kvSyncPromise;
     return;
   }
   kvSyncPromise = (async () => {
     try {
-      const rawVer = await kvGet(KV_VERSION_KEY);
-      const remoteVersion = Number(rawVer || 0);
-      const currentLocalVer = Number(state.stateVersion || 0);
+      if (KV_ENABLED) {
+        try {
+          const rawVer = await kvGet(KV_VERSION_KEY);
+          const remoteVersion = Number(rawVer || 0);
+          const currentLocalVer = Number(state.stateVersion || 0);
 
-      if (remoteVersion > localSyncedVersion || (!kvHydrated && remoteVersion > 0)) {
-        const rawState = await kvGet(KV_STATE_KEY);
-        if (typeof rawState === 'string' && rawState.length > 2) {
-          const parsed = mergeParsedState(JSON.parse(rawState));
-          parsed.stateVersion = Math.max(Number(parsed.stateVersion || 0), remoteVersion);
-          state = parsed;
-          localSyncedVersion = parsed.stateVersion;
-          writeStateToDisk(state);
+          if (remoteVersion > localSyncedVersion || (!kvHydrated && remoteVersion > 0)) {
+            const rawState = await kvGet(KV_STATE_KEY);
+            if (typeof rawState === 'string' && rawState.length > 2) {
+              const parsed = mergeParsedState(JSON.parse(rawState));
+              parsed.stateVersion = Math.max(Number(parsed.stateVersion || 0), remoteVersion);
+              state = parsed;
+              localSyncedVersion = parsed.stateVersion;
+              writeStateToDisk(state);
+              lastKvStatus = 'ok';
+              lastKvError = '';
+            }
+          } else if (!kvHydrated && remoteVersion === 0 && currentLocalVer > 0) {
+            await syncLocalUploadsToKv();
+            await saveState('KV_INITIAL_MIGRATION');
+            lastKvStatus = 'ok';
+            lastKvError = '';
+          } else {
+            lastKvStatus = remoteVersion > 0 ? 'ok' : 'empty';
+            lastKvError = '';
+          }
+          kvHydrated = true;
+        } catch (kvErr) {
+          lastKvStatus = 'error';
+          lastKvError = kvErr instanceof Error ? kvErr.message : 'KV sync failed.';
         }
-      } else if (!kvHydrated && remoteVersion === 0 && currentLocalVer > 0) {
-        // First time linking KV from an existing local dataset: seed KV & uploads automatically
-        await syncLocalUploadsToKv();
-        await saveState('KV_INITIAL_MIGRATION');
       }
-      kvHydrated = true;
-    } catch {
-      // Fall back gracefully to current in-memory/disk state
+
+      // If both local disk and KV have no saved records yet, auto-hydrate from Google Sheets Data Server
+      if (!sheetsHydrated && !hasMeaningfulData(state) && getConfiguredSheetsUrl()) {
+        sheetsHydrated = true;
+        const pulled = await pullSnapshotFromGoogleSheets();
+        if (pulled.ok && pulled.snapshot && hasMeaningfulData(pulled.snapshot)) {
+          const restored = mergeParsedState(pulled.snapshot);
+          restored.stateVersion = Math.max(Number(pulled.stateVersion || 0), restored.stateVersion || Date.now());
+          state = restored;
+          localSyncedVersion = restored.stateVersion;
+          writeStateToDisk(state);
+          if (KV_ENABLED) {
+            try {
+              const kvPayload = JSON.stringify({ ...state, uploadedImages: {} });
+              await kvPipeline([
+                ['SET', KV_STATE_KEY, kvPayload],
+                ['SET', KV_VERSION_KEY, String(state.stateVersion)],
+              ]);
+              lastKvStatus = 'ok';
+              lastKvError = '';
+            } catch (seedErr) {
+              lastKvStatus = 'error';
+              lastKvError = seedErr instanceof Error ? seedErr.message : 'KV seed failed.';
+            }
+          }
+        }
+      } else {
+        sheetsHydrated = true;
+      }
     } finally {
       kvSyncPromise = null;
     }
@@ -372,10 +448,11 @@ export function buildSanitizedSheetsSnapshot(sourceState = state) {
 export async function pushSnapshotToGoogleSheets(
   eventName = 'STATE_SYNC',
   {
-    url = process.env.GOOGLE_SHEETS_APP_SCRIPT_URL || SHEETS_APP_SCRIPT_URL,
+    url = getConfiguredSheetsUrl(),
     secret = process.env.GOOGLE_SHEETS_SYNC_SECRET || SHEETS_SYNC_SECRET,
     sourceState = state,
     fetchImpl = fetch,
+    forceOverwrite = false,
   } = {}
 ) {
   const validatedUrl = validateAppsScriptUrl(url);
@@ -387,12 +464,25 @@ export async function pushSnapshotToGoogleSheets(
     };
   }
 
+  if (!forceOverwrite && !hasMeaningfulData(sourceState)) {
+    return {
+      ok: true,
+      skippedOverwrite: true,
+      event: eventName,
+      syncedAt: new Date().toISOString(),
+    };
+  }
+
   try {
+    const losslessCopy = { ...sourceState, uploadedImages: {}, sheetsAppScriptUrlOverride: '' };
     const payload = {
+      action: 'push',
       secret: String(secret || '').trim(),
       event: String(eventName || 'STATE_SYNC'),
       stateVersion: Number(sourceState?.stateVersion || Date.now()),
+      forceOverwrite: Boolean(forceOverwrite),
       snapshot: buildSanitizedSheetsSnapshot(sourceState),
+      fullStateJson: JSON.stringify(losslessCopy),
     };
 
     const res = await fetchImpl(validatedUrl, {
@@ -414,24 +504,118 @@ export async function pushSnapshotToGoogleSheets(
     if (!parsed && text.trim().startsWith('<')) {
       const errMsg =
         'Google Apps Script returned an access/login page instead of JSON. Set deployment "Who has access" to "Anyone" and redeploy.';
+      lastSheetsStatus = 'error';
+      lastSheetsError = errMsg;
       console.error('Google Sheets backup error:', errMsg);
       return { ok: false, error: errMsg };
     }
 
     if (!res.ok || !parsed || parsed.ok !== true) {
       const errMsg = parsed?.error || `Google Sheets sync HTTP ${res.status}`;
+      lastSheetsStatus = 'error';
+      lastSheetsError = errMsg;
       console.error('Google Sheets backup error:', errMsg);
       return { ok: false, error: errMsg };
     }
 
+    const syncedAt = parsed.syncedAt || new Date().toISOString();
+    lastSheetsStatus = 'ok';
+    lastSheetsError = '';
+    lastSheetsSyncAt = syncedAt;
+
     return {
       ok: true,
+      skippedOverwrite: Boolean(parsed.skippedOverwrite),
       event: parsed.event || eventName,
-      syncedAt: parsed.syncedAt || new Date().toISOString(),
+      syncedAt,
     };
   } catch (err) {
     const msg = err instanceof Error ? err.message : 'Google Sheets sync failed.';
+    lastSheetsStatus = 'error';
+    lastSheetsError = msg;
     console.error('Google Sheets backup exception:', msg);
+    return { ok: false, error: msg };
+  }
+}
+
+export async function pullSnapshotFromGoogleSheets({
+  url = getConfiguredSheetsUrl(),
+  secret = process.env.GOOGLE_SHEETS_SYNC_SECRET || SHEETS_SYNC_SECRET,
+  fetchImpl = fetch,
+} = {}) {
+  const validatedUrl = validateAppsScriptUrl(url);
+  if (!validatedUrl) {
+    return { ok: false, error: 'GOOGLE_SHEETS_APP_SCRIPT_URL is not configured or invalid.' };
+  }
+  try {
+    // Check GET capability first so legacy Apps Script deployments are never hit with an unknown POST action
+    const capRes = await fetchImpl(validatedUrl, {
+      method: 'GET',
+      redirect: 'follow',
+      signal: AbortSignal.timeout(15000),
+    });
+    const capText = await capRes.text();
+    let capJson = null;
+    try {
+      capJson = JSON.parse(capText);
+    } catch {
+      capJson = null;
+    }
+    if (!capRes.ok || !capJson || capJson.ok !== true) {
+      const errMsg =
+        capJson?.error ||
+        (capText.trim().startsWith('<')
+          ? 'Google Apps Script returned an HTML login page. Set "Who has access" to "Anyone" and redeploy.'
+          : `Google Apps Script check failed (HTTP ${capRes.status}).`);
+      lastSheetsStatus = 'error';
+      lastSheetsError = errMsg;
+      return { ok: false, error: errMsg };
+    }
+    if (!capJson.supportsPull && !capJson.counts) {
+      const errMsg =
+        'Deployed Google Apps Script is outdated (pull not supported yet). Update Code.gs in Apps Script (Manage deployments -> Edit -> New version -> Deploy).';
+      lastSheetsStatus = 'error';
+      lastSheetsError = errMsg;
+      return { ok: false, error: errMsg };
+    }
+
+    const res = await fetchImpl(validatedUrl, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        action: 'pull',
+        secret: String(secret || '').trim(),
+      }),
+      redirect: 'follow',
+      signal: AbortSignal.timeout(25000),
+    });
+    const text = await res.text();
+    let parsed = null;
+    try {
+      parsed = JSON.parse(text);
+    } catch {
+      parsed = null;
+    }
+    if (!res.ok || !parsed || parsed.ok !== true || !parsed.snapshot) {
+      const errMsg = parsed?.error || `Google Sheets restore failed (HTTP ${res.status}).`;
+      lastSheetsStatus = 'error';
+      lastSheetsError = errMsg;
+      return { ok: false, error: errMsg };
+    }
+    lastSheetsStatus = 'ok';
+    lastSheetsError = '';
+    lastSheetsSyncAt = parsed.pulledAt || new Date().toISOString();
+    return {
+      ok: true,
+      stateVersion: Number(parsed.stateVersion || 0),
+      snapshot: parsed.snapshot,
+      counts: parsed.counts || {},
+      pulledAt: lastSheetsSyncAt,
+    };
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : 'Google Sheets pull failed.';
+    lastSheetsStatus = 'error';
+    lastSheetsError = msg;
     return { ok: false, error: msg };
   }
 }
@@ -450,6 +634,7 @@ async function saveState(eventName = 'STATE_SYNC', options = {}) {
 
     try {
       kvWriteChain = kvWriteChain
+        .catch(() => {})
         .then(() =>
           kvPipeline([
             ['SET', KV_STATE_KEY, serialized],
@@ -457,7 +642,11 @@ async function saveState(eventName = 'STATE_SYNC', options = {}) {
           ])
         );
       await kvWriteChain;
+      lastKvStatus = 'ok';
+      lastKvError = '';
     } catch (err) {
+      lastKvStatus = 'error';
+      lastKvError = err instanceof Error ? err.message : 'KV write failed.';
       console.error('Primary KV/Firebase sync error, triggering automatic Google Sheets failover backup:', err);
       primarySuccess = false;
     }
@@ -465,7 +654,10 @@ async function saveState(eventName = 'STATE_SYNC', options = {}) {
 
   // Secondary backup runs strictly after primary persistence completes, or automatically if primary failed
   if (options.syncSheets !== false && (getConfiguredSheetsUrl() || !primarySuccess)) {
-    const backupRes = await pushSnapshotToGoogleSheets(`${eventName}${primarySuccess ? '' : '_FAILOVER_BACKUP'}`);
+    const backupRes = await pushSnapshotToGoogleSheets(
+      `${eventName}${primarySuccess ? '' : '_FAILOVER_BACKUP'}`,
+      { forceOverwrite: Boolean(options.forceOverwrite) }
+    );
     if (!backupRes.ok && !primarySuccess) {
       console.error('Critical: Both primary persistence and Google Sheets backup failover failed.');
     }
@@ -746,15 +938,44 @@ export function createApiApp() {
     };
   }
 
+  function getSyncStatusSnapshot() {
+    return {
+      kvEnabled: KV_ENABLED,
+      kvStatus: KV_ENABLED ? lastKvStatus : KV_MISCONFIGURED_REASON ? 'error' : 'disabled',
+      kvError: lastKvError,
+      sheetsEnabled: Boolean(getConfiguredSheetsUrl()),
+      sheetsHasOverride: Boolean(state?.sheetsAppScriptUrlOverride),
+      sheetsStatus: getConfiguredSheetsUrl() ? lastSheetsStatus : 'disabled',
+      sheetsError: lastSheetsError,
+      lastSheetsSyncAt,
+      stateVersion: state.stateVersion || 0,
+      counts: {
+        users: state.users.length,
+        pendingUsers: state.pendingUsers.filter((p) => p.status === 'pending').length,
+        communityPosts: state.communityPosts.length,
+        news: state.news.length,
+        admins: state.admins.length,
+        auditLogs: state.auditLogs.length,
+      },
+    };
+  }
+
   app.get('/api/health', (_req, res) => {
+    const sync = getSyncStatusSnapshot();
     res.json({
       ok: true,
       service: 'the-lost-soles',
       serverless: IS_SERVERLESS,
       cloudSync: KV_ENABLED,
-      sheetsBackup: Boolean(getConfiguredSheetsUrl()),
+      kvStatus: sync.kvStatus,
+      kvError: sync.kvError,
+      sheetsBackup: sync.sheetsEnabled,
+      sheetsStatus: sync.sheetsStatus,
+      sheetsError: sync.sheetsError,
+      lastSheetsSyncAt: sync.lastSheetsSyncAt,
       emailjsConfigured: getRuntimeEmailJsConfig().configured,
-      stateVersion: state.stateVersion || 0,
+      stateVersion: sync.stateVersion,
+      counts: sync.counts,
     });
   });
 
@@ -1270,6 +1491,7 @@ export function createApiApp() {
       auditLogs: state.auditLogs,
       supportThreads: state.supportThreads,
       serverConfigPrivate: state.serverConfigPrivate,
+      syncStatus: getSyncStatusSnapshot(),
     });
   });
 
@@ -2124,7 +2346,7 @@ export function createApiApp() {
       return;
     }
     await syncStateFromKv();
-    const result = await pushSnapshotToGoogleSheets('MANUAL_BACKUP');
+    const result = await pushSnapshotToGoogleSheets('MANUAL_BACKUP', { forceOverwrite: true });
     if (!result.ok) {
       res.status(502).json({ error: result.error || 'Google Sheets backup failed.' });
       return;
@@ -2139,6 +2361,228 @@ export function createApiApp() {
     );
     await saveState('AUDIT_ONLY', { syncSheets: false });
     res.json({ ok: true, syncedAt: result.syncedAt });
+  }));
+
+  app.post('/api/admin/restore-sheets', requireAdmin, asyncHandler(async (req, res) => {
+    if (req.session.role !== 'Super Admin') {
+      res.status(403).json({ error: 'Only Super Admin can restore data from Google Sheets.' });
+      return;
+    }
+    if (!getConfiguredSheetsUrl()) {
+      res.status(400).json({
+        error: 'GOOGLE_SHEETS_APP_SCRIPT_URL is not configured in environment secrets.',
+      });
+      return;
+    }
+    const pulled = await pullSnapshotFromGoogleSheets();
+    if (!pulled.ok || !pulled.snapshot) {
+      res.status(502).json({ error: pulled.error || 'Failed to read backup from Google Sheets.' });
+      return;
+    }
+    const prevOverride = state.sheetsAppScriptUrlOverride || '';
+    const restored = mergeParsedState(pulled.snapshot);
+    restored.sheetsAppScriptUrlOverride = prevOverride || restored.sheetsAppScriptUrlOverride || '';
+    restored.stateVersion = Math.max(Number(pulled.stateVersion || 0), restored.stateVersion || Date.now());
+    state = restored;
+    localSyncedVersion = state.stateVersion;
+    pushAuditLog(
+      req.session.username || 'Super Admin',
+      req.session.role,
+      req.session.sub,
+      'SHEETS_RESTORED',
+      'Google Sheets',
+      `Restored realm state (${state.users.length} users, ${state.communityPosts.length} posts) from Google Sheets`
+    );
+    await saveState('SHEETS_RESTORED', { syncSheets: false });
+    res.json({ ok: true, pulledAt: pulled.pulledAt, counts: getSyncStatusSnapshot().counts });
+  }));
+
+  app.post('/api/admin/import-firebase', requireAdmin, asyncHandler(async (req, res) => {
+    if (req.session.role !== 'Super Admin') {
+      res.status(403).json({ error: 'Only Super Admin can import records from Firebase Firestore.' });
+      return;
+    }
+    const incoming = req.body || {};
+    let importedCount = 0;
+
+    if (Array.isArray(incoming.users)) {
+      const existingIds = new Set(state.users.map((u) => u.id));
+      for (const u of incoming.users) {
+        if (u?.id && !existingIds.has(u.id)) {
+          state.users.push(u);
+          existingIds.add(u.id);
+          importedCount++;
+        }
+      }
+    }
+    if (Array.isArray(incoming.pendingUsers)) {
+      const existingIds = new Set(state.pendingUsers.map((p) => p.id));
+      for (const p of incoming.pendingUsers) {
+        if (p?.id && !existingIds.has(p.id)) {
+          state.pendingUsers.push(p);
+          existingIds.add(p.id);
+          importedCount++;
+        }
+      }
+    }
+    if (Array.isArray(incoming.news)) {
+      const existingIds = new Set(state.news.map((n) => n.id));
+      for (const n of incoming.news) {
+        if (n?.id && !existingIds.has(n.id)) {
+          state.news.push(n);
+          existingIds.add(n.id);
+          importedCount++;
+        }
+      }
+    }
+    if (Array.isArray(incoming.communityPosts)) {
+      const existingIds = new Set(state.communityPosts.map((c) => c.id));
+      for (const c of incoming.communityPosts) {
+        if (c?.id && !existingIds.has(c.id)) {
+          state.communityPosts.push(c);
+          existingIds.add(c.id);
+          importedCount++;
+        }
+      }
+    }
+
+    if (importedCount > 0) {
+      pushAuditLog(
+        req.session.username || 'Super Admin',
+        req.session.role,
+        req.session.sub,
+        'FIREBASE_IMPORTED',
+        'Firebase Firestore',
+        `Imported ${importedCount} record(s) from Firebase Firestore into backend & Sheets`
+      );
+      await saveState('FIREBASE_IMPORTED', { forceOverwrite: true });
+    }
+    res.json({ ok: true, importedCount, counts: getSyncStatusSnapshot().counts });
+  }));
+
+  app.get('/api/admin/apps-script-code', requireAdmin, (_req, res) => {
+    if (_req.session.role !== 'Super Admin') {
+      res.status(403).json({ error: 'Only Super Admin can view the Apps Script source.' });
+      return;
+    }
+    const scriptPath = path.resolve(process.cwd(), 'google-apps-script', 'Code.gs');
+    if (!fs.existsSync(scriptPath)) {
+      res.status(404).json({ error: 'google-apps-script/Code.gs not found on server.' });
+      return;
+    }
+    res.json({ ok: true, code: fs.readFileSync(scriptPath, 'utf8') });
+  });
+
+  async function probeSheetsEndpoint(url) {
+    const validated = validateAppsScriptUrl(url);
+    if (!validated) {
+      return {
+        ok: false,
+        error: 'URL must be a valid https://script.google.com/macros/s/.../exec web app URL.',
+      };
+    }
+    try {
+      const capRes = await fetch(validated, {
+        method: 'GET',
+        redirect: 'follow',
+        signal: AbortSignal.timeout(15000),
+      });
+      const text = await capRes.text();
+      let json = null;
+      try {
+        json = JSON.parse(text);
+      } catch {
+        json = null;
+      }
+      if (!capRes.ok || !json || json.ok !== true) {
+        const err =
+          json?.error ||
+          (text.trim().startsWith('<')
+            ? 'Google Apps Script returned an HTML login page. Set "Who has access" to "Anyone" and redeploy.'
+            : `Google Apps Script HTTP ${capRes.status}`);
+        return { ok: false, error: err };
+      }
+      return {
+        ok: true,
+        url: validated,
+        supportsPull: Boolean(json.supportsPull || json.counts),
+        spreadsheetName: String(json.spreadsheetName || ''),
+        sheetsCount: Number(json.sheetsCount || 0),
+        counts: json.counts || null,
+      };
+    } catch (err) {
+      return {
+        ok: false,
+        error: err instanceof Error ? err.message : 'Failed to reach Google Apps Script URL.',
+      };
+    }
+  }
+
+  app.post('/api/admin/test-sheets', requireAdmin, asyncHandler(async (req, res) => {
+    if (req.session.role !== 'Super Admin') {
+      res.status(403).json({ error: 'Only Super Admin can test Google Sheets connection.' });
+      return;
+    }
+    const targetUrl = String(req.body?.url || '').trim() || getConfiguredSheetsUrl();
+    if (!targetUrl) {
+      res.status(400).json({ error: 'No Google Apps Script Web App URL provided or configured.' });
+      return;
+    }
+    const probe = await probeSheetsEndpoint(targetUrl);
+    if (!probe.ok) {
+      lastSheetsStatus = 'error';
+      lastSheetsError = probe.error;
+      res.status(502).json(probe);
+      return;
+    }
+    if (!probe.supportsPull) {
+      lastSheetsStatus = 'error';
+      lastSheetsError =
+        'Connected to spreadsheet, but Apps Script is on an older Code.gs version (pull/restore missing). Paste the new Code.gs and deploy a New version.';
+    } else {
+      lastSheetsStatus = 'ok';
+      lastSheetsError = '';
+    }
+    res.json(probe);
+  }));
+
+  app.post('/api/admin/sheets-config', requireAdmin, asyncHandler(async (req, res) => {
+    if (req.session.role !== 'Super Admin') {
+      res.status(403).json({ error: 'Only Super Admin can update the Google Sheets endpoint.' });
+      return;
+    }
+    const rawUrl = String(req.body?.url || '').trim();
+    if (!rawUrl) {
+      state.sheetsAppScriptUrlOverride = '';
+      await saveState('SHEETS_URL_CLEARED', { syncSheets: false });
+      res.json({ ok: true, cleared: true });
+      return;
+    }
+    const probe = await probeSheetsEndpoint(rawUrl);
+    if (!probe.ok) {
+      res.status(400).json({ error: probe.error });
+      return;
+    }
+    state.sheetsAppScriptUrlOverride = probe.url;
+    lastSheetsStatus = probe.supportsPull ? 'ok' : 'error';
+    lastSheetsError = probe.supportsPull
+      ? ''
+      : 'Connected to spreadsheet, but Apps Script needs the updated Code.gs (Manage deployments -> Edit -> New version).';
+    pushAuditLog(
+      req.session.username || 'Super Admin',
+      req.session.role,
+      req.session.sub,
+      'SHEETS_URL_UPDATED',
+      'Google Sheets Data Server',
+      `Updated active Apps Script Web App URL (${probe.spreadsheetName || 'Spreadsheet'})`
+    );
+    await saveState('SHEETS_URL_UPDATED', { syncSheets: false });
+    res.json({
+      ok: true,
+      supportsPull: probe.supportsPull,
+      spreadsheetName: probe.spreadsheetName,
+      counts: probe.counts,
+    });
   }));
 
   app.use('/api', (_req, res) => {
