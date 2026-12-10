@@ -79,10 +79,12 @@ function doGet(e) {
   try {
     var ss = getTargetSpreadsheet_();
     var counts = getSpreadsheetCounts_(ss);
+    var stateVersion = getSheetSnapshotVersion_(ss);
     return jsonResponse({
       ok: true,
       service: 'the-lost-soles-sheets-backup',
       supportsPull: true,
+      stateVersion: stateVersion,
       spreadsheetId: ss.getId(),
       spreadsheetName: ss.getName(),
       sheetsCount: ss.getSheets().length,
@@ -231,6 +233,15 @@ function getSpreadsheetCounts_(ss) {
 function getSheetRowCount_(ss, name) {
   var sheet = ss.getSheetByName(name);
   return sheet ? sheet.getLastRow() : 0;
+}
+
+function getSheetSnapshotVersion_(ss) {
+  var snapSheet = ss.getSheetByName(SYSTEM_SNAPSHOT_SHEET);
+  if (snapSheet && snapSheet.getLastRow() >= 2) {
+    var val = Number(snapSheet.getRange(2, 1).getValue() || 0);
+    if (!isNaN(val) && val > 0) return val;
+  }
+  return 0;
 }
 
 function spreadsheetHasSavedRecords_(ss) {

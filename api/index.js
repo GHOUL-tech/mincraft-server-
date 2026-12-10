@@ -69,10 +69,22 @@ function getConfiguredSheetsUrl() {
   );
 }
 
-const SESSION_SECRET = process.env.SESSION_SECRET || crypto.randomBytes(32).toString('hex');
 const DEFAULT_SUPER_ADMIN_ID = (process.env.SUPER_ADMIN_ID || 'Rahin').trim();
 const DEFAULT_SUPER_ADMIN_SCRYPT_HASH =
   'scrypt$7f8e9a1b2c3d4e5f6a7b8c9d0e1f2a3b$6f003c74d3214764581bff1567776a3e1af36657a0b62f26f867c73bb90a3170f41859051d8bee7b7879d6897ed0c7b63ff52ffcb256b046c6b25cf47cdccd5e';
+const SESSION_SECRET =
+  process.env.SESSION_SECRET ||
+  crypto
+    .createHmac('sha256', 'the-lost-soles-session-secret-v1')
+    .update(
+      String(
+        process.env.GOOGLE_SHEETS_APP_SCRIPT_URL ||
+          process.env.SUPER_ADMIN_PASSWORD ||
+          process.env.KV_REST_API_TOKEN ||
+          DEFAULT_SUPER_ADMIN_SCRYPT_HASH
+      )
+    )
+    .digest('hex');
 
 const VALID_ROLES = [
   'Super Admin',
@@ -249,6 +261,7 @@ let lastKvError = KV_MISCONFIGURED_REASON;
 let lastSheetsStatus = getConfiguredSheetsUrl() ? 'pending' : 'disabled';
 let lastSheetsError = '';
 let lastSheetsSyncAt = '';
+let lastSheetsPollAt = 0;
 
 async function kvGet(key) {
   if (!KV_ENABLED) return null;
@@ -369,30 +382,74 @@ async function syncStateFromKv() {
         }
       }
 
-      // If both local disk and KV have no saved records yet, auto-hydrate from Google Sheets Data Server
-      if (!sheetsHydrated && !hasMeaningfulData(state) && getConfiguredSheetsUrl()) {
-        sheetsHydrated = true;
-        const pulled = await pullSnapshotFromGoogleSheets();
-        if (pulled.ok && pulled.snapshot && hasMeaningfulData(pulled.snapshot)) {
-          const restored = mergeParsedState(pulled.snapshot);
-          restored.stateVersion = Math.max(Number(pulled.stateVersion || 0), restored.stateVersion || Date.now());
-          state = restored;
-          localSyncedVersion = restored.stateVersion;
-          writeStateToDisk(state);
-          if (KV_ENABLED) {
-            try {
-              const kvPayload = JSON.stringify({ ...state, uploadedImages: {} });
-              await kvPipeline([
-                ['SET', KV_STATE_KEY, kvPayload],
-                ['SET', KV_VERSION_KEY, String(state.stateVersion)],
-              ]);
-              lastKvStatus = 'ok';
-              lastKvError = '';
-            } catch (seedErr) {
-              lastKvStatus = 'error';
-              lastKvError = seedErr instanceof Error ? seedErr.message : 'KV seed failed.';
+      // Auto-hydrate from Google Sheets Data Server on cold start, and periodically refresh on serverless when KV is unavailable
+      const configuredSheetsUrl = getConfiguredSheetsUrl();
+      if (configuredSheetsUrl) {
+        const shouldColdHydrate = !sheetsHydrated && !hasMeaningfulData(state);
+        const shouldPollRemote =
+          IS_SERVERLESS &&
+          (!KV_ENABLED || lastKvStatus === 'error') &&
+          Date.now() - lastSheetsPollAt > 12000;
+
+        if (shouldColdHydrate) {
+          sheetsHydrated = true;
+          lastSheetsPollAt = Date.now();
+          const pulled = await pullSnapshotFromGoogleSheets();
+          if (pulled.ok && pulled.snapshot && hasMeaningfulData(pulled.snapshot)) {
+            const prevOverride = state.sheetsAppScriptUrlOverride || '';
+            const restored = mergeParsedState(pulled.snapshot);
+            restored.sheetsAppScriptUrlOverride = prevOverride || restored.sheetsAppScriptUrlOverride || '';
+            restored.stateVersion = Math.max(Number(pulled.stateVersion || 0), restored.stateVersion || Date.now());
+            state = restored;
+            localSyncedVersion = restored.stateVersion;
+            writeStateToDisk(state);
+            if (KV_ENABLED) {
+              try {
+                const kvPayload = JSON.stringify({ ...state, uploadedImages: {} });
+                await kvPipeline([
+                  ['SET', KV_STATE_KEY, kvPayload],
+                  ['SET', KV_VERSION_KEY, String(state.stateVersion)],
+                ]);
+                lastKvStatus = 'ok';
+                lastKvError = '';
+              } catch (seedErr) {
+                lastKvStatus = 'error';
+                lastKvError = seedErr instanceof Error ? seedErr.message : 'KV seed failed.';
+              }
             }
           }
+        } else if (shouldPollRemote) {
+          sheetsHydrated = true;
+          lastSheetsPollAt = Date.now();
+          try {
+            const capRes = await fetch(configuredSheetsUrl, {
+              method: 'GET',
+              redirect: 'follow',
+              signal: AbortSignal.timeout(5000),
+            });
+            const capJson = await capRes.json().catch(() => null);
+            const remoteVersion = Number(capJson?.stateVersion || 0);
+            if (capRes.ok && capJson?.ok && remoteVersion > Number(state.stateVersion || 0)) {
+              const pulled = await pullSnapshotFromGoogleSheets();
+              if (pulled.ok && pulled.snapshot && hasMeaningfulData(pulled.snapshot)) {
+                const prevOverride = state.sheetsAppScriptUrlOverride || '';
+                const restored = mergeParsedState(pulled.snapshot);
+                restored.sheetsAppScriptUrlOverride = prevOverride || restored.sheetsAppScriptUrlOverride || '';
+                restored.stateVersion = Math.max(
+                  Number(pulled.stateVersion || 0),
+                  remoteVersion,
+                  restored.stateVersion || Date.now()
+                );
+                state = restored;
+                localSyncedVersion = restored.stateVersion;
+                writeStateToDisk(state);
+              }
+            }
+          } catch {
+            // Non-blocking remote poll
+          }
+        } else {
+          sheetsHydrated = true;
         }
       } else {
         sheetsHydrated = true;
@@ -1184,6 +1241,36 @@ export function createApiApp() {
       token,
       adminProfile: sanitizeAdminForClient(adminRec),
       serverConfigPrivate: state.serverConfigPrivate,
+    });
+  });
+
+  app.get('/api/auth/me', requireAuth, (req, res) => {
+    if (req.session?.kind === 'admin') {
+      const adminRec = state.admins.find(
+        (a) => a.adminId === req.session?.adminId && a.active
+      );
+      if (!adminRec) {
+        res.status(401).json({ ok: false, error: 'Admin session is no longer active.' });
+        return;
+      }
+      res.json({
+        ok: true,
+        kind: 'admin',
+        adminProfile: sanitizeAdminForClient(adminRec),
+        serverConfigPrivate: state.serverConfigPrivate,
+      });
+      return;
+    }
+    const user = state.users.find((u) => u.id === req.session?.sub);
+    if (!user) {
+      res.status(401).json({ ok: false, error: 'Player session not found.' });
+      return;
+    }
+    res.json({
+      ok: true,
+      kind: 'player',
+      playerProfile: sanitizeUserForClient(user),
+      serverConfigPrivate: user.status === 'active' ? state.serverConfigPrivate : null,
     });
   });
 

@@ -240,8 +240,47 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     [bootstrapSuperAdminDocuments]
   );
 
-  // Auth listener
+  // Auth listener & automatic session restoration
   useEffect(() => {
+    const restoreBackendSession = async () => {
+      try {
+        const savedToken = window.localStorage.getItem('tls_auth_token');
+        if (!savedToken) return;
+        const res = await fetch('/api/auth/me', {
+          headers: { Authorization: `Bearer ${savedToken}` },
+        });
+        if (!res.ok) {
+          window.localStorage.removeItem('tls_auth_token');
+          return;
+        }
+        const data = await parseJsonResponse<{
+          ok?: boolean;
+          kind?: 'admin' | 'player';
+          adminProfile?: AdminAccount;
+          playerProfile?: UserProfile;
+          serverConfigPrivate?: ServerConfigPrivate | null;
+        }>(res);
+        if (!data.ok) {
+          window.localStorage.removeItem('tls_auth_token');
+          return;
+        }
+        setAuthToken(savedToken);
+        if (data.kind === 'admin' && data.adminProfile) {
+          setAdminProfile(data.adminProfile);
+          if (data.serverConfigPrivate) setServerConfigPrivate(data.serverConfigPrivate);
+          setAdminPortalUnlocked(true);
+          setIsAdminSessionActive(true);
+        } else if (data.kind === 'player' && data.playerProfile) {
+          setPlayerProfile(data.playerProfile);
+          if (data.serverConfigPrivate) setServerConfigPrivate(data.serverConfigPrivate);
+        }
+      } catch {
+        // ignore transient network errors during session restore
+      }
+    };
+
+    void restoreBackendSession();
+
     const unsub = onAuthStateChanged(auth, async (user) => {
       setFirebaseUser(user);
       if (user) {
@@ -355,6 +394,11 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
           }
         }
 
+        try {
+          window.localStorage.setItem('tls_auth_token', data.token);
+        } catch {
+          // ignore storage quota errors
+        }
         setAuthToken(data.token);
         setPlayerProfile(data.playerProfile);
         if (data.serverConfigPrivate) {
@@ -400,6 +444,11 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         return { ok: false, message: data.error || 'Invalid Admin ID or Password.' };
       }
 
+      try {
+        window.localStorage.setItem('tls_auth_token', data.token);
+      } catch {
+        // ignore storage quota errors
+      }
       setAuthToken(data.token);
       setAdminProfile(data.adminProfile);
       if (data.serverConfigPrivate) {
@@ -439,6 +488,11 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       if (auth.currentUser) {
         await signOut(auth);
       }
+    } catch {
+      // ignore
+    }
+    try {
+      window.localStorage.removeItem('tls_auth_token');
     } catch {
       // ignore
     }

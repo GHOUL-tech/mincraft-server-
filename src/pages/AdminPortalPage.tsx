@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { deleteObject, ref } from 'firebase/storage';
 import {
   AlertTriangle,
@@ -298,6 +298,8 @@ export function AdminPortalPage() {
     }
   }, [authToken, isAdminSessionActive]);
 
+  const autoFirebaseSyncedRef = useRef(false);
+
   useEffect(() => {
     if (!authToken || !adminProfile || !isAdminSessionActive) return;
     void loadDashboard();
@@ -309,6 +311,38 @@ export function AdminPortalPage() {
     }, 5000);
     return () => clearInterval(timer);
   }, [authToken, adminProfile, isAdminSessionActive, loadDashboard]);
+
+  // Automatically sync backend state -> Firebase Firestore when already connected
+  useEffect(() => {
+    if (
+      autoFirebaseSyncedRef.current ||
+      !isSuperAdmin ||
+      !firebaseUser ||
+      !syncStatus ||
+      (usersList.length === 0 && pendingUsers.length === 0 && newsList.length === 0)
+    ) {
+      return;
+    }
+    autoFirebaseSyncedRef.current = true;
+    void syncFullStateToFirebase({
+      serverConfigPublic,
+      serverConfigPrivate,
+      users: usersList,
+      pendingUsers,
+      news: newsList,
+    }).catch(() => {
+      // Non-blocking background mirror
+    });
+  }, [
+    isSuperAdmin,
+    firebaseUser,
+    syncStatus,
+    usersList,
+    pendingUsers,
+    newsList,
+    serverConfigPublic,
+    serverConfigPrivate,
+  ]);
 
   const loadThreadMessages = useCallback(async () => {
     if (!authToken || !activeThread) {
@@ -1879,8 +1913,8 @@ export function AdminPortalPage() {
                   </div>
                   <p className="text-xs text-[#9AA6B2]">
                     {firebaseUser
-                      ? `Signed in as ${firebaseUser.email || firebaseUser.uid}`
-                      : 'Connect your Super Admin Google account (rahinemployee@gmail.com) to read/write Firestore directly.'}
+                      ? `Connected as ${firebaseUser.email || firebaseUser.uid} — auto-syncing changes.`
+                      : 'Optional cloud mirror. Google Sheets + Backend already auto-connect & auto-save on Vercel without Google Sign-In.'}
                   </p>
                   <div className="flex flex-wrap gap-2 pt-1">
                     {!firebaseUser && (
